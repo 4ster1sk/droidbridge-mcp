@@ -1,0 +1,46 @@
+[Unit]
+Description=droidbridge-mcp Android control MCP server
+Documentation=https://git.tomadoi.com/4sterisk/droidbridge-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=droidbridge
+Group=droidbridge
+SupplementaryGroups=plugdev
+Environment=HOME=/var/lib/droidbridge
+ExecStart=/usr/local/bin/droidbridge serve --config /etc/droidbridge/config.json
+Restart=on-failure
+RestartSec=3
+StateDirectory=droidbridge
+StateDirectoryMode=0700
+RuntimeDirectory=droidbridge
+RuntimeDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

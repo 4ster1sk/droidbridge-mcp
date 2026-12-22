@@ -1,0 +1,42 @@
+{
+  "listen": "192.168.1.10:8765",
+  "allowedHosts": [
+    "192.168.1.10:8765",
+    "127.0.0.1:8765",
+    "localhost:8765"
+  ],
+  "tokenFile": "/etc/droidbridge/token",
+  "tls": {
+    "certFile": "",
+    "keyFile": ""
+  },
+  "adb": {
+    "path": "/usr/bin/adb",
+    "serverPort": 5038
+  },
+  "limits": {
+    "maxConcurrent": 4,
+    "execTimeoutSec": 60,
+    "maxOutputBytes": 1048576,
+    "maxTransferBytes": 8388608,
+    "maxRequestBytes": 12582912
+  },
+  "wireless": {
+    "allowCidrs": []
+  },
+  "allowDestructive": false,
+  "devicePathPrefixes": [
+    "/sdcard/",
+    "/data/local/tmp/"
+  ],
+  "audit": {
+    "dir": "/var/lib/droidbridge/audit",
+    "retentionDays": 90,
+    "saveScreenshots": true,
+    "screenshotRetentionDays": 30
+  },
+  "viewer": {
+    "scrcpyPath": "/usr/bin/scrcpy",
+    "adminSocket": "/run/droidbridge/admin.sock"
+  }
+}
