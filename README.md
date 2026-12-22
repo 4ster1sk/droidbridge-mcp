@@ -41,6 +41,7 @@ Android 実機を MCP (Model Context Protocol) 経由で操作するための、
 make build          # bin/droidbridge
 make test           # go vet + go test -race
 make dist           # Linux amd64 / arm64 バイナリと SHA256SUMS
+make deb            # Debian 12 以降向け .deb パッケージ (amd64 / arm64) と SHA256SUMS
 ```
 
 Go 1.24 以降が必要です。scrcpy と adb はホストに別途インストールしてください。
@@ -282,7 +283,27 @@ MCP 経由で `connect_wireless` / `pair_wireless` / `disconnect_wireless` を�
 
 ---
 
-## systemd でのデプロイ
+## Debian 12 以降向け `.deb` パッケージでのインストール
+
+GitHub Actions の CI（`.github/workflows/ci.yml`）では、`amd64` / `arm64` 向けの `.deb` パッケージを自動生成し、`v*` タグの push 時に GitHub Releases へ添付します。ローカルでも `make deb` で同じパッケージを生成できます。
+
+```sh
+sudo apt install ./droidbridge-mcp_<version>_amd64.deb
+
+# 1. Bearer トークンを生成
+sudo droidbridge token generate --out /etc/droidbridge/token
+sudo chown droidbridge:droidbridge /etc/droidbridge/token
+
+# 2. 必要に応じて /etc/droidbridge/config.json を編集 (listen / allowedHosts 等)
+sudo droidbridge check --config /etc/droidbridge/config.json
+
+# 3. systemd サービスを有効化・起動
+sudo systemctl enable --now droidbridge.service
+```
+
+---
+
+## systemd でのデプロイ（手動）
 
 `packaging/` に必要なファイルがあります。
 
