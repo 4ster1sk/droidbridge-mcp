@@ -49,6 +49,7 @@ type Config struct {
 	Devices          string            `json:"devices,omitempty"`
 	PhysicalSize     string            `json:"physicalSize,omitempty"`
 	OverrideSize     string            `json:"overrideSize,omitempty"`
+	Orientation      int               `json:"orientation,omitempty"`
 	Battery          string            `json:"battery,omitempty"`
 	Packages         []string          `json:"packages,omitempty"`
 	Properties       map[string]string `json:"properties,omitempty"`
@@ -354,6 +355,9 @@ func shellBuiltin(cfg Config, serial string, rawArgs []string) Response {
 		}
 		return Response{Stdout: "Physical size: " + physical + "\n"}
 
+	case strings.HasPrefix(trimmed, "dumpsys input"):
+		return Response{Stdout: fmt.Sprintf("  SurfaceOrientation: %d\n", cfg.Orientation)}
+
 	case strings.HasPrefix(trimmed, "dumpsys battery"):
 		if cfg.Battery != "" {
 			return Response{Stdout: cfg.Battery}
@@ -510,7 +514,7 @@ func execInBuiltin(rawArgs []string, stdinLen int) Response {
 			return Response{Stdout: "Failure [INSTALL_FAILED_INVALID_APK]\n", ExitCode: 1}
 		}
 		return Response{Stdout: "Success\n"}
-	case strings.HasPrefix(trimmed, "sh -c") || len(parts) > 0:
+	case strings.HasPrefix(trimmed, "cat >") || strings.HasPrefix(trimmed, "sh -c") || len(parts) > 0:
 		return Response{}
 	default:
 		return Response{}

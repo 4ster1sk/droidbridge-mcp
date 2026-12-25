@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=droidbridge
 Group=droidbridge
-SupplementaryGroups=plugdev
+SupplementaryGroups=plugdev droidbridge-view
 Environment=HOME=/var/lib/droidbridge
 ExecStart=/usr/local/bin/droidbridge serve --config /etc/droidbridge/config.json
 Restart=on-failure
@@ -16,7 +16,7 @@ RestartSec=3
 StateDirectory=droidbridge
 StateDirectoryMode=0700
 RuntimeDirectory=droidbridge
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict

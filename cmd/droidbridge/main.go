@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
-	"unicode"
 
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/adb"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/admin"
@@ -294,7 +293,6 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	if adminSrv != nil {
 		_ = adminSrv.Close()
 	}
-	_ = logger.Close()
 
 	if serveErr != nil {
 		fmt.Fprintf(stderr, "droidbridge: server error: %v\n", serveErr)
@@ -315,21 +313,6 @@ func warnInsecureListen(cfg config.Config, stderr io.Writer) {
 	if host == "0.0.0.0" || host == "::" {
 		fmt.Fprintf(stderr, "warning: listen %q binds to all interfaces without TLS; bearer tokens and MCP traffic will be plaintext\n", cfg.Listen)
 	}
-}
-
-func validateTokenString(token string) error {
-	if token == "" {
-		return errors.New("token must not be empty")
-	}
-	if len(token) < 16 {
-		return errors.New("token must be at least 16 bytes")
-	}
-	for _, r := range token {
-		if unicode.IsControl(r) {
-			return errors.New("token must not contain control characters or newlines")
-		}
-	}
-	return nil
 }
 
 func cmdStdioProxy(args []string, stdout, stderr io.Writer) int {
@@ -356,7 +339,7 @@ func cmdStdioProxy(args []string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		token = strings.TrimSpace(os.Getenv("DROIDBRIDGE_TOKEN"))
-		if err := validateTokenString(token); err != nil {
+		if err := config.ValidateToken(token); err != nil {
 			fmt.Fprintf(stderr, "droidbridge: DROIDBRIDGE_TOKEN: %v (or pass --token-file)\n", err)
 			return 1
 		}
@@ -365,11 +348,10 @@ func cmdStdioProxy(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	err = stdioproxy.Run(ctx, stdioproxy.Options{
-		URL:    *url,
-		Token:  token,
-		In:     os.Stdin,
-		Out:    stdout,
-		ErrOut: stderr,
+		URL:   *url,
+		Token: token,
+		In:    os.Stdin,
+		Out:   stdout,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "droidbridge: stdio-proxy: %v\n", err)
@@ -405,9 +387,7 @@ func cmdView(args []string, stdout, stderr io.Writer) int {
 		scrcpy = *scrcpyPath
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	err = viewer.Run(ctx, viewer.Options{
+	err = viewer.Run(context.Background(), viewer.Options{
 		ScrcpyPath:     scrcpy,
 		ADBPath:        cfg.ADB.Path,
 		ADBServerPort:  port,
@@ -695,6 +675,12 @@ func parsePositionalFlags(args []string) (positionals []string, configPath strin
 				return nil, "", 0, false, fmt.Errorf("invalid --adb-port value")
 			}
 			adbPort = port
+		case strings.HasPrefix(arg, "-adb-port="):
+			port, convErr := strconv.Atoi(strings.TrimPrefix(arg, "-adb-port="))
+			if convErr != nil {
+				return nil, "", 0, false, fmt.Errorf("invalid -adb-port value")
+			}
+			adbPort = port
 		case arg == "--":
 			positionals = append(positionals, args[i+1:]...)
 			return positionals, configPath, adbPort, help, nil
@@ -804,9 +790,11 @@ func cmdPair(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	res, err := runner.Run(ctx, "", []string{"pair", pos[0], pos[1]}, nil)
+	res.Stdout = []byte(strings.ReplaceAll(string(res.Stdout), pos[1], "[REDACTED]"))
+	res.Stderr = []byte(strings.ReplaceAll(string(res.Stderr), pos[1], "[REDACTED]"))
 	writeResultOutputs(stdout, stderr, res)
 	if err != nil {
-		fmt.Fprintf(stderr, "droidbridge: %v\n", err)
+		fmt.Fprintf(stderr, "droidbridge: %s\n", strings.ReplaceAll(err.Error(), pos[1], "[REDACTED]"))
 		return 1
 	}
 	return 0

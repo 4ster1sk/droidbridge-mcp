@@ -2,12 +2,8 @@ package device
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,57 +11,21 @@ import (
 	"time"
 
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/adb"
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 )
 
-var fakeADBPath string
-
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "droidbridge-device-fake-adb-")
-	if err != nil {
-		panic(err)
-	}
-	bin := filepath.Join(dir, "fake-adb")
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
-	}
-	cmd := exec.Command(goBin, "build", "-o", bin, ".")
-	cmd.Dir = filepath.Join("..", "..", "testdata", "fake-adb")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(dir)
-		panic("build fake-adb: " + err.Error() + "\n" + string(out))
-	}
-	fakeADBPath = bin
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(testutil.RunWithFakeADB(m))
 }
 
-type fakeConfig struct {
-	Devices      string `json:"devices,omitempty"`
-	PhysicalSize string `json:"physicalSize,omitempty"`
-	OverrideSize string `json:"overrideSize,omitempty"`
-}
-
-type fakeLogEntry struct {
-	Args       []string `json:"args"`
-	Subcommand string   `json:"subcommand"`
-}
-
-func newTestManager(t *testing.T, cfg *fakeConfig) (*Manager, string) {
+func newTestManager(t *testing.T, cfg *testutil.FakeConfig) (*Manager, string) {
 	t.Helper()
 	home := t.TempDir()
 	if cfg != nil {
-		data, err := json.Marshal(cfg)
-		if err != nil {
-			t.Fatalf("marshal fake config: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(home, "fake-adb-config.json"), data, 0o600); err != nil {
-			t.Fatalf("write fake config: %v", err)
-		}
+		testutil.WriteFakeConfig(t, home, *cfg)
 	}
 	runner, err := adb.NewRunner(adb.RunnerOptions{
-		Path:       fakeADBPath,
+		Path:       testutil.FakeADBPath(),
 		ServerPort: 5038,
 		Home:       home,
 		Timeout:    2 * time.Second,
@@ -74,29 +34,6 @@ func newTestManager(t *testing.T, cfg *fakeConfig) (*Manager, string) {
 		t.Fatalf("NewRunner: %v", err)
 	}
 	return NewManager(runner), home
-}
-
-func readFakeLog(t *testing.T, home string) []fakeLogEntry {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(home, "fake-adb-log.jsonl"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		t.Fatalf("read fake log: %v", err)
-	}
-	var entries []fakeLogEntry
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry fakeLogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("decode fake log: %v", err)
-		}
-		entries = append(entries, entry)
-	}
-	return entries
 }
 
 const sampleDevices = `List of devices attached
@@ -113,7 +50,7 @@ emulator-5554          device product:sdk model:Pixel_7 device:panther transport
 R58M123456A            unauthorized usb:1-1 transport_id:3
 ZY22OFFLINE            offline transport_id:4
 `
-		m, _ := newTestManager(t, &fakeConfig{Devices: single})
+		m, _ := newTestManager(t, &testutil.FakeConfig{Devices: single})
 		serial, err := m.ResolveSerial(context.Background(), "")
 		if err != nil {
 			t.Fatalf("ResolveSerial: %v", err)
@@ -132,7 +69,7 @@ ZY22OFFLINE            offline transport_id:4
 R58M123456A            unauthorized usb:1-1 transport_id:3
 ZY22OFFLINE            offline transport_id:4
 `
-		m, _ := newTestManager(t, &fakeConfig{Devices: offlineOnly})
+		m, _ := newTestManager(t, &testutil.FakeConfig{Devices: offlineOnly})
 		_, err := m.ResolveSerial(context.Background(), "")
 		if !errors.Is(err, ErrNoOnlineDevices) {
 			t.Fatalf("err = %v, want ErrNoOnlineDevices", err)
@@ -140,7 +77,7 @@ ZY22OFFLINE            offline transport_id:4
 	})
 
 	t.Run("error with multiple online devices", func(t *testing.T) {
-		m, _ := newTestManager(t, &fakeConfig{Devices: sampleDevices})
+		m, _ := newTestManager(t, &testutil.FakeConfig{Devices: sampleDevices})
 		_, err := m.ResolveSerial(context.Background(), "")
 		if !errors.Is(err, ErrMultipleDevices) {
 			t.Fatalf("err = %v, want ErrMultipleDevices", err)
@@ -155,7 +92,7 @@ ZY22OFFLINE            offline transport_id:4
 	})
 
 	t.Run("reject unknown serial", func(t *testing.T) {
-		m, _ := newTestManager(t, &fakeConfig{Devices: sampleDevices})
+		m, _ := newTestManager(t, &testutil.FakeConfig{Devices: sampleDevices})
 		_, err := m.ResolveSerial(context.Background(), "not-a-real-device")
 		if !errors.Is(err, ErrDeviceNotFound) {
 			t.Fatalf("err = %v, want ErrDeviceNotFound", err)
@@ -163,7 +100,7 @@ ZY22OFFLINE            offline transport_id:4
 	})
 
 	t.Run("reject unauthorized and offline serials", func(t *testing.T) {
-		m, _ := newTestManager(t, &fakeConfig{Devices: sampleDevices})
+		m, _ := newTestManager(t, &testutil.FakeConfig{Devices: sampleDevices})
 		for _, serial := range []string{"R58M123456A", "ZY22OFFLINE"} {
 			_, err := m.ResolveSerial(context.Background(), serial)
 			if !errors.Is(err, ErrDeviceNotFound) {
@@ -173,12 +110,12 @@ ZY22OFFLINE            offline transport_id:4
 	})
 
 	t.Run("reject malformed serial before invoking adb", func(t *testing.T) {
-		m, home := newTestManager(t, &fakeConfig{Devices: sampleDevices})
+		m, home := newTestManager(t, &testutil.FakeConfig{Devices: sampleDevices})
 		_, err := m.ResolveSerial(context.Background(), "; rm -rf /")
 		if !errors.Is(err, adb.ErrInvalidSerial) {
 			t.Fatalf("err = %v, want ErrInvalidSerial", err)
 		}
-		if entries := readFakeLog(t, home); len(entries) != 0 {
+		if entries := testutil.ReadFakeLog(t, home); len(entries) != 0 {
 			t.Fatalf("malformed serial invoked adb: %#v", entries)
 		}
 	})
@@ -295,7 +232,7 @@ func TestWithDeviceLockRespectsContextCancellation(t *testing.T) {
 
 func TestGetScreenSizePhysicalAndOverride(t *testing.T) {
 	t.Run("physical only", func(t *testing.T) {
-		m, home := newTestManager(t, &fakeConfig{PhysicalSize: "1080x2400"})
+		m, home := newTestManager(t, &testutil.FakeConfig{PhysicalSize: "1080x2400"})
 		w, h, err := m.GetScreenSize(context.Background(), "emulator-5554")
 		if err != nil {
 			t.Fatalf("GetScreenSize: %v", err)
@@ -303,9 +240,9 @@ func TestGetScreenSizePhysicalAndOverride(t *testing.T) {
 		if w != 1080 || h != 2400 {
 			t.Fatalf("size = %dx%d, want 1080x2400", w, h)
 		}
-		entries := readFakeLog(t, home)
-		if len(entries) != 1 {
-			t.Fatalf("expected 1 adb invocation, got %d", len(entries))
+		entries := testutil.ReadFakeLog(t, home)
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 adb invocations (wm size + dumpsys input), got %d", len(entries))
 		}
 		want := []string{"-s", "emulator-5554", "shell", "wm", "size"}
 		if strings.Join(entries[0].Args, " ") != strings.Join(want, " ") {
@@ -314,7 +251,7 @@ func TestGetScreenSizePhysicalAndOverride(t *testing.T) {
 	})
 
 	t.Run("prefer override", func(t *testing.T) {
-		m, _ := newTestManager(t, &fakeConfig{PhysicalSize: "1080x2400", OverrideSize: "720x1600"})
+		m, _ := newTestManager(t, &testutil.FakeConfig{PhysicalSize: "1080x2400", OverrideSize: "720x1600"})
 		w, h, err := m.GetScreenSize(context.Background(), "emulator-5554")
 		if err != nil {
 			t.Fatalf("GetScreenSize: %v", err)
@@ -323,10 +260,44 @@ func TestGetScreenSizePhysicalAndOverride(t *testing.T) {
 			t.Fatalf("size = %dx%d, want override 720x1600", w, h)
 		}
 	})
+
+	t.Run("landscape rotation 90 and 270 swaps dimensions", func(t *testing.T) {
+		for _, rot := range []int{1, 3} {
+			m, _ := newTestManager(t, &testutil.FakeConfig{PhysicalSize: "1080x2400", Orientation: rot})
+			w, h, err := m.GetScreenSize(context.Background(), "emulator-5554")
+			if err != nil {
+				t.Fatalf("rot=%d GetScreenSize: %v", rot, err)
+			}
+			if w != 2400 || h != 1080 {
+				t.Fatalf("rot=%d size = %dx%d, want 2400x1080", rot, w, h)
+			}
+		}
+		m, _ := newTestManager(t, &testutil.FakeConfig{PhysicalSize: "1080x2400", Orientation: 2})
+		w, h, err := m.GetScreenSize(context.Background(), "emulator-5554")
+		if err != nil || w != 1080 || h != 2400 {
+			t.Fatalf("rot=2 size = %dx%d err=%v, want 1080x2400", w, h, err)
+		}
+	})
+
+	t.Run("fallback when orientation query fails", func(t *testing.T) {
+		m, _ := newTestManager(t, &testutil.FakeConfig{
+			PhysicalSize: "1080x2400",
+			Rules: []testutil.FakeRule{
+				{Subcommand: "shell", Match: "dumpsys input", ExitCode: 1, Stderr: "error\n"},
+			},
+		})
+		w, h, err := m.GetScreenSize(context.Background(), "emulator-5554")
+		if err != nil {
+			t.Fatalf("GetScreenSize fallback: %v", err)
+		}
+		if w != 1080 || h != 2400 {
+			t.Fatalf("size = %dx%d, want 1080x2400", w, h)
+		}
+	})
 }
 
 func TestGetScreenSizeCacheAndExpiry(t *testing.T) {
-	m, home := newTestManager(t, &fakeConfig{PhysicalSize: "1080x2400"})
+	m, home := newTestManager(t, &testutil.FakeConfig{PhysicalSize: "1080x2400"})
 	base := time.Now()
 	current := base
 	m.now = func() time.Time { return current }
@@ -337,24 +308,24 @@ func TestGetScreenSizeCacheAndExpiry(t *testing.T) {
 	if w, h, err := m.GetScreenSize(context.Background(), "emulator-5554"); err != nil || w != 1080 || h != 2400 {
 		t.Fatalf("cached GetScreenSize = %dx%d, %v", w, h, err)
 	}
-	if entries := readFakeLog(t, home); len(entries) != 1 {
-		t.Fatalf("cache hit should not invoke adb; log entries = %d", len(entries))
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 2 {
+		t.Fatalf("cache hit should not invoke adb; log entries = %d, want 2", len(entries))
 	}
 
 	current = base.Add(31 * time.Second)
 	if _, _, err := m.GetScreenSize(context.Background(), "emulator-5554"); err != nil {
 		t.Fatalf("expired GetScreenSize: %v", err)
 	}
-	if entries := readFakeLog(t, home); len(entries) != 2 {
-		t.Fatalf("expired cache should query adb again; log entries = %d", len(entries))
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 4 {
+		t.Fatalf("expired cache should query adb again; log entries = %d, want 4", len(entries))
 	}
 
 	m.InvalidateScreenSize("emulator-5554")
 	if _, _, err := m.GetScreenSize(context.Background(), "emulator-5554"); err != nil {
 		t.Fatalf("GetScreenSize after invalidate: %v", err)
 	}
-	if entries := readFakeLog(t, home); len(entries) != 3 {
-		t.Fatalf("invalidate should force query; log entries = %d", len(entries))
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 6 {
+		t.Fatalf("invalidate should force query; log entries = %d, want 6", len(entries))
 	}
 }
 
@@ -362,6 +333,7 @@ func TestValidateDevicePath(t *testing.T) {
 	prefixes := []string{"/sdcard/", "/data/local/tmp/"}
 	allowed := map[string]string{
 		"/sdcard/foo.txt":          "/sdcard/foo.txt",
+		"/sdcard/foo..bar.txt":     "/sdcard/foo..bar.txt",
 		"/sdcard/sub/dir/file.png": "/sdcard/sub/dir/file.png",
 		"/data/local/tmp/app.apk":  "/data/local/tmp/app.apk",
 		"/sdcard//double/slash":    "/sdcard/double/slash",
@@ -388,7 +360,7 @@ func TestValidateDevicePath(t *testing.T) {
 		"/sdcard/a\x1bb",
 		"relative/file.txt",
 		"/sdcard/",
-		"/sdcard/foo..bar",
+		"/sdcard/..",
 	}
 	for _, input := range rejected {
 		if got, err := ValidateDevicePath(input, prefixes); err == nil {

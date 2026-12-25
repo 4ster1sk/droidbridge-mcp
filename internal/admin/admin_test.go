@@ -29,7 +29,7 @@ func newTestLogger(t *testing.T, dir string) *audit.Logger {
 	return logger
 }
 
-func rawSend(t *testing.T, socketPath, payload string) {
+func rawSend(t *testing.T, socketPath, payload string) string {
 	t.Helper()
 	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
 	if err != nil {
@@ -41,7 +41,8 @@ func rawSend(t *testing.T, socketPath, payload string) {
 	if uconn, ok := conn.(*net.UnixConn); ok {
 		_ = uconn.CloseWrite()
 	}
-	_, _ = io.Copy(io.Discard, conn)
+	resp, _ := io.ReadAll(conn)
+	return string(resp)
 }
 
 func TestAdminServerPersistsViewerEvents(t *testing.T) {
@@ -133,10 +134,16 @@ func TestAdminServerRejectsInvalidEventsAndOversizedFrames(t *testing.T) {
 		t.Fatal("SendEvent accepted an invalid event type")
 	}
 
-	rawSend(t, socketPath, "{\"event\":\"shell\",\"serial\":\"SERIAL123\"}\n")
-	rawSend(t, socketPath, "{\"event\":\"viewer_start\",\"serial\":\"SERIAL123\"}\n")
+	if got := rawSend(t, socketPath, "{\"event\":\"shell\",\"serial\":\"SERIAL123\"}\n"); got != "" {
+		t.Fatalf("rejected event received unexpected response %q", got)
+	}
+	if got := rawSend(t, socketPath, "{\"event\":\"viewer_start\",\"serial\":\"SERIAL123\"}\n"); strings.TrimSpace(got) != "ok" {
+		t.Fatalf("valid event response = %q, want ok", got)
+	}
 	oversized := `{"event":"viewer_start","serial":"` + strings.Repeat("A", 5000) + `"}` + "\n"
-	rawSend(t, socketPath, oversized)
+	if got := rawSend(t, socketPath, oversized); got != "" {
+		t.Fatalf("oversized frame received unexpected response %q", got)
+	}
 
 	// Give any erroneous handler time to write.
 	time.Sleep(50 * time.Millisecond)
@@ -271,4 +278,115 @@ func TestSendEventReturnsErrorWithoutAcknowledgement(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("fake admin server goroutine did not exit")
 	}
+}
+
+func TestSendEventFailsOnEOFMaxConnsAndAuditError(t *testing.T) {
+	t.Run("EOF without ok", func(t *testing.T) {
+		root := t.TempDir()
+		socketPath := filepath.Join(root, "eof.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			conn, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, conn)
+			_ = conn.Close()
+		}()
+		err = SendEvent(context.Background(), socketPath, ViewerEvent{Event: EventViewerStart})
+		if err == nil {
+			t.Fatal("SendEvent succeeded on EOF without ok")
+		}
+	})
+
+	t.Run("maxConns exceeded", func(t *testing.T) {
+		root := t.TempDir()
+		logger := newTestLogger(t, filepath.Join(root, "audit"))
+		socketPath := filepath.Join(root, "max.sock")
+		srv, err := NewServer(socketPath, logger)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.maxConns = 1
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// Hold the single connection slot open.
+		holder, err := net.DialTimeout("unix", socketPath, time.Second)
+		if err != nil {
+			t.Fatalf("dial holder: %v", err)
+		}
+		defer holder.Close()
+		// Wait until server registers the connection.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			srv.mu.Lock()
+			n := len(srv.conns)
+			srv.mu.Unlock()
+			if n == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := SendEvent(context.Background(), socketPath, ViewerEvent{Event: EventViewerStart}); err == nil {
+			t.Fatal("SendEvent succeeded when maxConns was exceeded")
+		}
+	})
+
+	t.Run("audit log failure", func(t *testing.T) {
+		root := t.TempDir()
+		logger := newTestLogger(t, filepath.Join(root, "audit"))
+		socketPath := filepath.Join(root, "fail.sock")
+		srv, err := NewServer(socketPath, logger)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// Closing the audit logger forces s.logEvent to fail.
+		_ = logger.Close()
+		if err := SendEvent(context.Background(), socketPath, ViewerEvent{Event: EventViewerStart}); err == nil {
+			t.Fatal("SendEvent succeeded despite audit logger failure")
+		}
+	})
+
+	t.Run("readTimeout", func(t *testing.T) {
+		root, err := os.MkdirTemp("", "adm-")
+		if err != nil {
+			t.Fatalf("mkdirtemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		logger := newTestLogger(t, filepath.Join(root, "audit"))
+		socketPath := filepath.Join(root, "t.sock")
+		srv, err := NewServer(socketPath, logger)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.readTimeout = 80 * time.Millisecond
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		conn, err := net.DialTimeout("unix", socketPath, time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 16)
+		n, err := conn.Read(buf)
+		if n != 0 || err != io.EOF {
+			t.Fatalf("idle client read = (%d, %v), want (0, io.EOF)", n, err)
+		}
+	})
 }

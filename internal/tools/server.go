@@ -4,9 +4,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type listDevicesInput struct {
-	Serial string `json:"serial,omitempty" jsonschema:"Optional device serial; omitted selects the only online device"`
-}
+type listDevicesInput struct{}
 
 type deviceInfoInput struct {
 	Serial string `json:"serial,omitempty" jsonschema:"Optional device serial; omitted selects the only online device"`
@@ -157,7 +155,7 @@ func NewServer(svc *Service, version string) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "disconnect_wireless",
-		Description: "Disconnect from a wireless adb device at an IP literal and port.",
+		Description: "Disconnect from a wireless adb device at an allowed private IP literal and port.",
 	}, svc.toolDisconnectWireless)
 
 	mcp.AddTool(server, &mcp.Tool{

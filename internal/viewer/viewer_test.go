@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/admin"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/audit"
@@ -33,24 +37,12 @@ func newFakeScrcpy(t *testing.T, dir string, exitCode int) fakeScrcpy {
 		"  printf 'WAYLAND_DISPLAY=%s\\n' \"$WAYLAND_DISPLAY\"\n" +
 		"  printf 'XDG_RUNTIME_DIR=%s\\n' \"$XDG_RUNTIME_DIR\"\n" +
 		"} > '" + envPath + "'\n" +
-		"exit " + itoa(exitCode) + "\n"
+		"exit " + strconv.Itoa(exitCode) + "\n"
 	path := filepath.Join(dir, "fake-scrcpy.sh")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake scrcpy: %v", err)
 	}
 	return fakeScrcpy{path: path, argsPath: argsPath, envPath: envPath}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var digits []byte
-	for n > 0 {
-		digits = append([]byte{byte('0' + n%10)}, digits...)
-		n /= 10
-	}
-	return string(digits)
 }
 
 func readNonEmptyLines(t *testing.T, path string) []string {
@@ -231,11 +223,17 @@ func TestRunFallsBackToViewerJSONL(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("got %d fallback lines, want 2: %v", len(lines), lines)
 	}
-	var events []admin.ViewerEvent
+	var events []fallbackViewerEvent
 	for _, line := range lines {
-		var ev admin.ViewerEvent
+		var ev fallbackViewerEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatalf("decode fallback line: %v", err)
+		}
+		if ev.Timestamp == "" {
+			t.Fatalf("fallback line missing ts: %s", line)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, ev.Timestamp); err != nil {
+			t.Fatalf("invalid fallback ts %q: %v", ev.Timestamp, err)
 		}
 		events = append(events, ev)
 	}
@@ -244,6 +242,88 @@ func TestRunFallsBackToViewerJSONL(t *testing.T) {
 	}
 	if events[1].Event != admin.EventViewerStop || events[1].ExitCode != 3 {
 		t.Fatalf("unexpected stop event: %+v", events[1])
+	}
+}
+
+func TestRunFallsBackWhenAdminRejectsConnection(t *testing.T) {
+	root := t.TempDir()
+	fake := newFakeScrcpy(t, root, 0)
+	socketPath := filepath.Join(root, "reject.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			// Close without writing "ok\n" to simulate rejection/failure.
+			_, _ = io.Copy(io.Discard, conn)
+			_ = conn.Close()
+		}
+	}()
+
+	fallbackDir := filepath.Join(root, "fallback")
+	if err := Run(context.Background(), Options{
+		ScrcpyPath:     fake.path,
+		ADBPath:        "/usr/bin/adb",
+		ADBServerPort:  5038,
+		Serial:         "SERIAL123",
+		AdminSocket:    socketPath,
+		FallbackLogDir: fallbackDir,
+	}); err != nil {
+		t.Fatalf("viewer.Run: %v", err)
+	}
+	lines := readNonEmptyLines(t, filepath.Join(fallbackDir, "viewer.jsonl"))
+	if len(lines) != 2 {
+		t.Fatalf("fallback lines = %d, want 2", len(lines))
+	}
+}
+
+func TestRunContextCancellationStopsChild(t *testing.T) {
+	root := t.TempDir()
+	startedFile := filepath.Join(root, "started")
+	fakePath := filepath.Join(root, "slow-scrcpy.sh")
+	script := "#!/bin/sh\n" +
+		"touch '" + startedFile + "'\n" +
+		"exec sleep 30\n"
+	if err := os.WriteFile(fakePath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write slow scrcpy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, Options{
+			ScrcpyPath:     fakePath,
+			ADBPath:        "/usr/bin/adb",
+			ADBServerPort:  5038,
+			Serial:         "SERIAL123",
+			AdminSocket:    "",
+			FallbackLogDir: filepath.Join(root, "fallback"),
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected error when child terminated by context cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("viewer.Run did not terminate child on context cancellation")
 	}
 }
 

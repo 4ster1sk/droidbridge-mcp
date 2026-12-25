@@ -104,7 +104,7 @@ type deviceListItem struct {
 }
 
 func (s *Service) toolListDevices(ctx context.Context, req *mcp.CallToolRequest, in listDevicesInput) (*mcp.CallToolResult, any, error) {
-	return s.runTool(ctx, req, "list_devices", in.Serial, toArgsMap(in), func(ctx context.Context) (*mcp.CallToolResult, error) {
+	return s.runTool(ctx, req, "list_devices", "", toArgsMap(in), func(ctx context.Context) (*mcp.CallToolResult, error) {
 		res, err := s.runAdb(ctx, "", []string{"devices", "-l"}, nil)
 		if err != nil {
 			return nil, err
@@ -425,7 +425,7 @@ func (s *Service) toolUIDump(ctx context.Context, req *mcp.CallToolRequest, in u
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.runAdb(ctx, serial, []string{"exec-out", "uiautomator", "dump", "/dev/tty"}, nil)
+		res, err := s.runAdb(ctx, serial, []string{"exec-out", "uiautomator", "dump", "/dev/stdout"}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -807,10 +807,14 @@ func (s *Service) toolInstallAPK(ctx context.Context, req *mcp.CallToolRequest, 
 		if err != nil {
 			return nil, err
 		}
+		out := strings.TrimSpace(string(res.Stdout))
+		if strings.Contains(out, "Failure") && !strings.Contains(out, "Success") {
+			return nil, fmt.Errorf("apk install failed: %s", out)
+		}
 		return jsonResult(map[string]any{
 			"ok":     true,
 			"bytes":  len(raw),
-			"output": strings.TrimSpace(string(res.Stdout)),
+			"output": out,
 		})
 	})
 }
@@ -853,8 +857,7 @@ func (s *Service) toolPushFile(ctx context.Context, req *mcp.CallToolRequest, in
 		if err != nil {
 			return nil, err
 		}
-		script := "cat > " + adb.ShellEscapeArg(cleaned)
-		_, err = s.runAdb(ctx, serial, []string{"exec-in", "sh", "-c", script}, bytes.NewReader(raw))
+		_, err = s.runAdb(ctx, serial, []string{"exec-in", "cat > " + adb.ShellEscapeArg(cleaned)}, bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
@@ -878,6 +881,9 @@ func (s *Service) toolPullFile(ctx context.Context, req *mcp.CallToolRequest, in
 		serial, err := s.resolveSerial(ctx, in.Serial)
 		if err != nil {
 			return nil, err
+		}
+		if rec := recorderFromContext(ctx); rec != nil {
+			rec.setSuppressPreview()
 		}
 		capBytes := int(maxBytes) + 1
 		res, err := s.runAdbWithLimits(ctx, 0, serial, []string{"exec-out", "cat", adb.ShellEscapeArg(cleaned)}, nil, capBytes)

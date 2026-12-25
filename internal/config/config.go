@@ -236,8 +236,8 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Viewer.ScrcpyPath) == "" {
 		return errors.New("viewer.scrcpyPath must not be empty")
 	}
-	if !strings.HasPrefix(c.Viewer.AdminSocket, "/") || strings.Contains(c.Viewer.AdminSocket, "..") {
-		return errors.New("viewer.adminSocket must be an absolute path without '..'")
+	if c.Viewer.AdminSocket != "" && (!strings.HasPrefix(c.Viewer.AdminSocket, "/") || strings.Contains(c.Viewer.AdminSocket, "..")) {
+		return errors.New("viewer.adminSocket must be empty or an absolute path without '..'")
 	}
 
 	return nil
@@ -365,6 +365,23 @@ func (c Config) IsAllowedWirelessAddr(addrPort string) (netip.AddrPort, error) {
 	return netip.AddrPort{}, fmt.Errorf("wireless address %q is not in wireless.allowCidrs", addrPort)
 }
 
+// ValidateToken checks that a bearer token is non-empty, at least 16 bytes
+// long, and contains no control characters.
+func ValidateToken(token string) error {
+	if token == "" || strings.TrimSpace(token) == "" {
+		return errors.New("token must not be empty")
+	}
+	if len(token) < 16 {
+		return errors.New("token must be at least 16 bytes")
+	}
+	for _, r := range token {
+		if unicode.IsControl(r) {
+			return errors.New("token must not contain control characters or newlines")
+		}
+	}
+	return nil
+}
+
 // LoadToken reads a bearer token from path, trims surrounding whitespace, and
 // rejects missing, short, or control-character-containing tokens.
 func LoadToken(path string) (string, error) {
@@ -376,16 +393,8 @@ func LoadToken(path string) (string, error) {
 		return "", fmt.Errorf("read token file %s: %w", path, err)
 	}
 	token := strings.TrimSpace(string(data))
-	if token == "" {
-		return "", errors.New("token file is empty")
-	}
-	if len(token) < 16 {
-		return "", errors.New("token must be at least 16 bytes")
-	}
-	for _, r := range token {
-		if unicode.IsControl(r) {
-			return "", errors.New("token must not contain control characters or newlines")
-		}
+	if err := ValidateToken(token); err != nil {
+		return "", err
 	}
 	return token, nil
 }

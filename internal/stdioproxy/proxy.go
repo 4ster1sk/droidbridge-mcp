@@ -15,10 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/config"
 )
 
 // Options configures the stdio-to-HTTP proxy.
@@ -27,7 +28,6 @@ type Options struct {
 	Token      string
 	In         io.Reader
 	Out        io.Writer
-	ErrOut     io.Writer
 	HTTPClient *http.Client
 }
 
@@ -203,13 +203,8 @@ func prepare(opts Options) (string, *http.Client, error) {
 	if u.Host == "" || u.Hostname() == "" {
 		return "", nil, errors.New("stdioproxy: URL must include a host")
 	}
-	if strings.TrimSpace(opts.Token) == "" {
-		return "", nil, errors.New("stdioproxy: token must not be empty")
-	}
-	for _, r := range opts.Token {
-		if unicode.IsControl(r) {
-			return "", nil, errors.New("stdioproxy: token must not contain control characters")
-		}
+	if err := config.ValidateToken(opts.Token); err != nil {
+		return "", nil, fmt.Errorf("stdioproxy: %w", err)
 	}
 
 	var (

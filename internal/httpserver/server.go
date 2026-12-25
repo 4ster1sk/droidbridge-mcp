@@ -16,8 +16,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -27,9 +27,57 @@ import (
 )
 
 const (
-	mcpPath    = "/mcp"
-	healthPath = "/healthz"
+	mcpPath               = "/mcp"
+	healthPath            = "/healthz"
+	defaultSessionTimeout = 30 * time.Minute
+	bodyReadTimeout       = 30 * time.Second
+	denyAuditBurst        = 30
+	denyAuditRefill       = time.Second
 )
+
+type denyAuditLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+	now    func() time.Time
+}
+
+func newDenyAuditLimiter() *denyAuditLimiter {
+	nowFn := time.Now
+	return &denyAuditLimiter{
+		tokens: denyAuditBurst,
+		last:   nowFn(),
+		now:    nowFn,
+	}
+}
+
+func (l *denyAuditLimiter) allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if elapsed := now.Sub(l.last); elapsed > 0 {
+		l.tokens += float64(elapsed) / float64(denyAuditRefill)
+		if l.tokens > denyAuditBurst {
+			l.tokens = denyAuditBurst
+		}
+		l.last = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+func newStreamableHTTPOptions() *mcp.StreamableHTTPOptions {
+	return &mcp.StreamableHTTPOptions{
+		SessionTimeout: defaultSessionTimeout,
+		// Host and Origin validation is performed by this package's
+		// middleware against cfg.AllowedHosts, so disable the SDK's
+		// localhost-only heuristic.
+		DisableLocalhostProtection: true,
+	}
+}
 
 // Server wraps an *http.Server and a StreamableHTTPHandler with request
 // validation middleware.
@@ -41,19 +89,15 @@ type Server struct {
 	mcpHandler   *mcp.StreamableHTTPHandler
 	httpServer   *http.Server
 	sem          chan struct{}
+	denyLimiter  *denyAuditLimiter
 }
 
 // New constructs a Server. It rejects an empty token and an empty allowed host
 // list. The returned Server is ready to be used as an http.Handler via Handler
 // or to serve directly via ListenAndServe.
 func New(cfg config.Config, token string, svc *tools.Service, auditLogger *audit.Logger, version string) (*Server, error) {
-	if token == "" || strings.TrimSpace(token) == "" {
-		return nil, errors.New("bearer token must not be empty")
-	}
-	for _, r := range token {
-		if unicode.IsControl(r) {
-			return nil, errors.New("bearer token must not contain control characters")
-		}
+	if err := config.ValidateToken(token); err != nil {
+		return nil, fmt.Errorf("bearer %w", err)
 	}
 	if svc == nil {
 		return nil, errors.New("tools service must not be nil")
@@ -87,12 +131,7 @@ func New(cfg config.Config, token string, svc *tools.Service, auditLogger *audit
 	mcpServer := tools.NewServer(svc, version)
 	mcpHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return mcpServer },
-		&mcp.StreamableHTTPOptions{
-			// Host and Origin validation is performed by this package's
-			// middleware against cfg.AllowedHosts, so disable the SDK's
-			// localhost-only heuristic.
-			DisableLocalhostProtection: true,
-		},
+		newStreamableHTTPOptions(),
 	)
 
 	s := &Server{
@@ -101,6 +140,7 @@ func New(cfg config.Config, token string, svc *tools.Service, auditLogger *audit
 		audit:        auditLogger,
 		mcpHandler:   mcpHandler,
 		sem:          make(chan struct{}, cfg.Limits.MaxConcurrent),
+		denyLimiter:  newDenyAuditLimiter(),
 	}
 	s.tokenHash = sha256.Sum256([]byte(token))
 	s.httpServer = &http.Server{
@@ -219,6 +259,10 @@ func (s *Server) enforceBodyLimit(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return false
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	body, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
@@ -286,6 +330,9 @@ func (s *Server) authorized(header string) bool {
 }
 
 func (s *Server) deny(event, remote, session, msg string) {
+	if s.denyLimiter != nil && !s.denyLimiter.allow() {
+		return
+	}
 	s.logAudit(audit.Record{
 		Event:      event,
 		MCPSession: session,
@@ -317,20 +364,14 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	srv := s.httpServer
-	srv.Addr = s.cfg.Listen
-	srv.Handler = s
 
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", srv.Addr, err)
 	}
 
-	useTLS := s.cfg.TLS.CertFile != "" || s.cfg.TLS.KeyFile != ""
+	useTLS := s.cfg.TLS.CertFile != "" && s.cfg.TLS.KeyFile != ""
 	if useTLS {
-		if s.cfg.TLS.CertFile == "" || s.cfg.TLS.KeyFile == "" {
-			_ = ln.Close()
-			return errors.New("tls.certFile and tls.keyFile must both be set or both be empty")
-		}
 		cert, err := tls.LoadX509KeyPair(s.cfg.TLS.CertFile, s.cfg.TLS.KeyFile)
 		if err != nil {
 			_ = ln.Close()

@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,63 +26,14 @@ import (
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/config"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/device"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/httpserver"
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/tools"
 )
 
-var fakeADBPath string
-
 const proxyToken = "proxy-bearer-token-0123456789-SECRET"
 
-const defaultDevices = `List of devices attached
-emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_7 device:panther transport_id:1
-R58M123456A            unauthorized usb:1-1 transport_id:3
-`
-
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "droidbridge-stdioproxy-fake-adb-")
-	if err != nil {
-		panic(err)
-	}
-	bin := filepath.Join(dir, "fake-adb")
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
-	}
-	cmd := exec.Command(goBin, "build", "-o", bin, ".")
-	cmd.Dir = filepath.Join("..", "..", "testdata", "fake-adb")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(dir)
-		panic("build fake-adb: " + err.Error() + "\n" + string(out))
-	}
-	fakeADBPath = bin
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
-}
-
-type fakeConfig struct {
-	Devices          string            `json:"devices,omitempty"`
-	PhysicalSize     string            `json:"physicalSize,omitempty"`
-	OverrideSize     string            `json:"overrideSize,omitempty"`
-	Battery          string            `json:"battery,omitempty"`
-	Packages         []string          `json:"packages,omitempty"`
-	Properties       map[string]string `json:"properties,omitempty"`
-	UIAutomatorXML   string            `json:"uiautomatorXml,omitempty"`
-	Logcat           string            `json:"logcat,omitempty"`
-	Files            map[string]string `json:"files,omitempty"`
-	ScreenshotBase64 string            `json:"screenshotBase64,omitempty"`
-	DelayMs          int               `json:"delayMs,omitempty"`
-}
-
-func writeFakeConfig(t *testing.T, home string, fc fakeConfig) {
-	t.Helper()
-	data, err := json.Marshal(fc)
-	if err != nil {
-		t.Fatalf("marshal fake config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "fake-adb-config.json"), data, 0o600); err != nil {
-		t.Fatalf("write fake config: %v", err)
-	}
+	os.Exit(testutil.RunWithFakeADB(m))
 }
 
 type proxyEnv struct {
@@ -95,20 +44,20 @@ type proxyEnv struct {
 	endpoint string
 }
 
-func newProxyEnv(t *testing.T, fc fakeConfig) *proxyEnv {
+func newProxyEnv(t *testing.T, fc testutil.FakeConfig) *proxyEnv {
 	t.Helper()
 	home := t.TempDir()
 	if fc.Devices == "" {
-		fc.Devices = defaultDevices
+		fc.Devices = testutil.DefaultDevices
 	}
-	writeFakeConfig(t, home, fc)
+	testutil.WriteFakeConfig(t, home, fc)
 
 	auditDir := filepath.Join(t.TempDir(), "audit")
 	ts := httptest.NewUnstartedServer(http.NotFoundHandler())
 	host := ts.Listener.Addr().String()
 
 	cfg := config.Default()
-	cfg.ADB.Path = fakeADBPath
+	cfg.ADB.Path = testutil.FakeADBPath()
 	cfg.Audit.Dir = auditDir
 	cfg.Wireless.AllowCIDRs = []string{"192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"}
 	cfg.Limits.MaxOutputBytes = 1 << 20
@@ -119,7 +68,7 @@ func newProxyEnv(t *testing.T, fc fakeConfig) *proxyEnv {
 	}
 
 	runner, err := adb.NewRunner(adb.RunnerOptions{
-		Path:           fakeADBPath,
+		Path:           testutil.FakeADBPath(),
 		ServerPort:     5038,
 		Home:           home,
 		Timeout:        5 * time.Second,
@@ -171,41 +120,8 @@ func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	return ""
 }
 
-func rawAuditLog(t *testing.T, dir string) string {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, "audit-*.jsonl"))
-	if err != nil {
-		t.Fatalf("glob audit: %v", err)
-	}
-	var b strings.Builder
-	for _, path := range matches {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read audit file: %v", err)
-		}
-		b.Write(data)
-	}
-	return b.String()
-}
-
-func verifyAudit(t *testing.T, dir string) {
-	t.Helper()
-	results, err := audit.VerifyDir(dir)
-	if err != nil {
-		t.Fatalf("VerifyDir: %v", err)
-	}
-	if len(results) == 0 {
-		t.Fatal("VerifyDir found no audit files")
-	}
-	for _, r := range results {
-		if !r.OK {
-			t.Fatalf("audit file %s failed verification: %v", r.Name, r.Err)
-		}
-	}
-}
-
 func TestProxyEndToEnd(t *testing.T) {
-	env := newProxyEnv(t, fakeConfig{})
+	env := newProxyEnv(t, testutil.FakeConfig{})
 	defer env.ts.Close()
 
 	inR, inW := io.Pipe()
@@ -216,11 +132,10 @@ func TestProxyEndToEnd(t *testing.T) {
 	proxyErrCh := make(chan error, 1)
 	go func() {
 		proxyErrCh <- Run(context.Background(), Options{
-			URL:    env.endpoint,
-			Token:  proxyToken,
-			In:     inR,
-			Out:    outW,
-			ErrOut: io.Discard,
+			URL:   env.endpoint,
+			Token: proxyToken,
+			In:    inR,
+			Out:   outW,
 		})
 	}()
 
@@ -324,10 +239,10 @@ func TestProxyEndToEnd(t *testing.T) {
 			t.Errorf("audit log missing tool_call for %s", want)
 		}
 	}
-	if raw := rawAuditLog(t, env.auditDir); strings.Contains(raw, proxyToken) {
+	if raw := testutil.RawAuditLog(t, env.auditDir); strings.Contains(raw, proxyToken) {
 		t.Fatal("audit log leaked bearer token")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 
 	// Closing the local client closes stdin to the proxy, which must exit
 	// cleanly on EOF.
@@ -382,7 +297,6 @@ func TestRedirectRefusedAndTokenNotForwarded(t *testing.T) {
 			Token:      proxyToken,
 			In:         strings.NewReader(initLine),
 			Out:        outW,
-			ErrOut:     io.Discard,
 			HTTPClient: &http.Client{}, // proxy must still force redirect refusal
 		})
 	}()
@@ -506,11 +420,10 @@ func TestCleanExitOnEOFAndCancel(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- Run(context.Background(), Options{
-				URL:    dummy.URL + "/mcp",
-				Token:  proxyToken,
-				In:     inR,
-				Out:    outW,
-				ErrOut: io.Discard,
+				URL:   dummy.URL + "/mcp",
+				Token: proxyToken,
+				In:    inR,
+				Out:   outW,
 			})
 		}()
 		select {
@@ -534,11 +447,10 @@ func TestCleanExitOnEOFAndCancel(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- Run(ctx, Options{
-				URL:    dummy.URL + "/mcp",
-				Token:  proxyToken,
-				In:     inR,
-				Out:    outW,
-				ErrOut: io.Discard,
+				URL:   dummy.URL + "/mcp",
+				Token: proxyToken,
+				In:    inR,
+				Out:   outW,
 			})
 		}()
 		time.Sleep(50 * time.Millisecond)
@@ -554,7 +466,7 @@ func TestCleanExitOnEOFAndCancel(t *testing.T) {
 	})
 
 	t.Run("server shutdown", func(t *testing.T) {
-		env := newProxyEnv(t, fakeConfig{})
+		env := newProxyEnv(t, testutil.FakeConfig{})
 		inR, inW := io.Pipe()
 		outR, outW := io.Pipe()
 		defer inR.Close()
@@ -563,11 +475,10 @@ func TestCleanExitOnEOFAndCancel(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- Run(context.Background(), Options{
-				URL:    env.endpoint,
-				Token:  proxyToken,
-				In:     inR,
-				Out:    outW,
-				ErrOut: io.Discard,
+				URL:   env.endpoint,
+				Token: proxyToken,
+				In:    inR,
+				Out:   outW,
 			})
 		}()
 
@@ -635,5 +546,55 @@ func TestCleanExitOnEOFAndCancel(t *testing.T) {
 		}
 		_ = inW.Close()
 		_ = outW.Close()
+	})
+}
+
+func TestParseErrorAndDrainPendingOnEOF(t *testing.T) {
+	t.Run("invalid JSON returns ParseError", func(t *testing.T) {
+		env := newProxyEnv(t, testutil.FakeConfig{})
+		var out bytes.Buffer
+		err := Run(context.Background(), Options{
+			URL:   env.endpoint,
+			Token: proxyToken,
+			In:    strings.NewReader("not-valid-json\n"),
+			Out:   &out,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var resp struct {
+			Error *struct {
+				Code int64 `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("decode parse error response %q: %v", out.String(), err)
+		}
+		if resp.Error == nil || resp.Error.Code != jsonrpc.CodeParseError {
+			t.Fatalf("error = %+v, want code %d", resp.Error, jsonrpc.CodeParseError)
+		}
+	})
+
+	t.Run("EOF drains in-flight request before exiting", func(t *testing.T) {
+		env := newProxyEnv(t, testutil.FakeConfig{DelayMs: 150})
+		initLine := `{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"drain-test","version":"1.0"}}}` + "\n"
+		var out bytes.Buffer
+		err := Run(context.Background(), Options{
+			URL:   env.endpoint,
+			Token: proxyToken,
+			In:    strings.NewReader(initLine),
+			Out:   &out,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		msg, err := jsonrpc.DecodeMessage(bytes.TrimSpace(out.Bytes()))
+		if err != nil {
+			t.Fatalf("decode drained response %q: %v", out.String(), err)
+		}
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok || fmt.Sprint(resp.ID.Raw()) != "7" || resp.Error != nil {
+			t.Fatalf("unexpected drained response: %#v", msg)
+		}
 	})
 }

@@ -197,6 +197,9 @@ if [ "$1" = "configure" ]; then
   fi
 
   # Fallback if systemd-sysusers did not create the accounts (e.g. minimal containers).
+  if ! getent group plugdev >/dev/null 2>&1; then
+    groupadd --system plugdev || true
+  fi
   if ! getent group droidbridge >/dev/null 2>&1; then
     groupadd --system droidbridge || true
   fi
@@ -209,11 +212,11 @@ if [ "$1" = "configure" ]; then
       --shell /usr/sbin/nologin droidbridge || true
   fi
 
-  if getent group droidbridge >/dev/null 2>&1; then
-    chown root:droidbridge /etc/droidbridge
+  if getent group droidbridge-view >/dev/null 2>&1; then
+    chown root:droidbridge-view /etc/droidbridge
     chmod 0750 /etc/droidbridge
     if [ -f /etc/droidbridge/config.json ]; then
-      chown root:droidbridge /etc/droidbridge/config.json
+      chown root:droidbridge-view /etc/droidbridge/config.json
       chmod 0640 /etc/droidbridge/config.json
     fi
   fi

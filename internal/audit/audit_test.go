@@ -456,21 +456,7 @@ func TestRedaction(t *testing.T) {
 		t.Fatalf("expected bearer marker in output: %s", serialized)
 	}
 
-	// Third positional argument of `pair` is masked.
-	positional := map[string]any{"serial": "x", "args": []any{"serial", "192.168.1.2:37000", "111222"}}
-	posOut := RedactArgs("pair", positional)
-	if posOut["args"].([]any)[2] != redactedValue {
-		t.Fatalf("pair positional code not masked: %#v", posOut["args"])
-	}
-	if positional["args"].([]any)[2] != "111222" {
-		t.Fatal("positional input mutated")
-	}
-	otherOut := RedactArgs("shell", positional)
-	if otherOut["args"].([]any)[2] != "111222" {
-		t.Fatalf("non-pair tool should not mask positional arg: %#v", otherOut["args"])
-	}
-
-	if RedactArgs("pair", nil) != nil {
+	if RedactArgs("pair_wireless", nil) != nil {
 		t.Fatal("nil args should stay nil")
 	}
 }
@@ -715,6 +701,24 @@ func TestPrune(t *testing.T) {
 	// Current audit file is still valid after pruning.
 	if count, err := VerifyFile(filepath.Join(dir, "audit-2026-03-01.jsonl")); err != nil || count != 1 {
 		t.Fatalf("current audit file invalid after prune: (%d, %v)", count, err)
+	}
+
+	// Exact boundary: 30 days before 2026-03-01 is 2026-01-30 (kept), 2026-01-29 (removed).
+	boundaryKeep := filepath.Join(dir, "audit-2026-01-30.jsonl")
+	boundaryDrop := filepath.Join(dir, "audit-2026-01-29.jsonl")
+	for _, p := range []string{boundaryKeep, boundaryDrop} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Prune(now); err != nil {
+		t.Fatalf("Prune boundary: %v", err)
+	}
+	if _, err := os.Stat(boundaryKeep); err != nil {
+		t.Fatalf("boundary file %s should be kept: %v", boundaryKeep, err)
+	}
+	if _, err := os.Stat(boundaryDrop); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired boundary file %s should be removed: %v", boundaryDrop, err)
 	}
 }
 

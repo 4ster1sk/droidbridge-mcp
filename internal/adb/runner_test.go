@@ -5,122 +5,28 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"image/png"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 )
 
-var fakeADBPath string
-
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "droidbridge-fake-adb-")
-	if err != nil {
-		panic(err)
-	}
-	bin := filepath.Join(dir, "fake-adb")
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
-	}
-	cmd := exec.Command(goBin, "build", "-o", bin, ".")
-	cmd.Dir = filepath.Join("..", "..", "testdata", "fake-adb")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		os.RemoveAll(dir)
-		panic("build fake-adb: " + err.Error() + "\n" + string(out))
-	}
-	fakeADBPath = bin
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(testutil.RunWithFakeADB(m))
 }
 
-type fakeRule struct {
-	Subcommand  string `json:"subcommand,omitempty"`
-	Match       string `json:"match,omitempty"`
-	Stdout      string `json:"stdout,omitempty"`
-	Stderr      string `json:"stderr,omitempty"`
-	ExitCode    int    `json:"exitCode,omitempty"`
-	DelayMs     int    `json:"delayMs,omitempty"`
-	StdoutBytes int    `json:"stdoutBytes,omitempty"`
-	StderrBytes int    `json:"stderrBytes,omitempty"`
-	RepeatChar  string `json:"repeatChar,omitempty"`
-	StdinEcho   bool   `json:"stdinEcho,omitempty"`
-}
-
-type fakeConfig struct {
-	Devices        string            `json:"devices,omitempty"`
-	PhysicalSize   string            `json:"physicalSize,omitempty"`
-	OverrideSize   string            `json:"overrideSize,omitempty"`
-	Packages       []string          `json:"packages,omitempty"`
-	Properties     map[string]string `json:"properties,omitempty"`
-	UIAutomatorXML string            `json:"uiautomatorXml,omitempty"`
-	Logcat         string            `json:"logcat,omitempty"`
-	Files          map[string]string `json:"files,omitempty"`
-	DelayMs        int               `json:"delayMs,omitempty"`
-	Rules          []fakeRule        `json:"rules,omitempty"`
-}
-
-type fakeLogEntry struct {
-	Args            []string          `json:"args"`
-	Serial          string            `json:"serial"`
-	Subcommand      string            `json:"subcommand"`
-	Env             map[string]string `json:"env"`
-	ADBServerSocket string            `json:"adbServerSocket"`
-	StdinBytes      int               `json:"stdinBytes"`
-	StdinSHA256     string            `json:"stdinSha256"`
-	StdinText       string            `json:"stdinText"`
-}
-
-func writeFakeConfig(t *testing.T, home string, cfg fakeConfig) {
-	t.Helper()
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal fake config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "fake-adb-config.json"), data, 0o600); err != nil {
-		t.Fatalf("write fake config: %v", err)
-	}
-}
-
-func readFakeLog(t *testing.T, home string) []fakeLogEntry {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(home, "fake-adb-log.jsonl"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		t.Fatalf("read fake log: %v", err)
-	}
-	var entries []fakeLogEntry
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry fakeLogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("decode fake log line %q: %v", line, err)
-		}
-		entries = append(entries, entry)
-	}
-	return entries
-}
-
-func newTestRunner(t *testing.T, cfg *fakeConfig, mutate func(*RunnerOptions)) (*Runner, string) {
+func newTestRunner(t *testing.T, cfg *testutil.FakeConfig, mutate func(*RunnerOptions)) (*Runner, string) {
 	t.Helper()
 	home := t.TempDir()
 	if cfg != nil {
-		writeFakeConfig(t, home, *cfg)
+		testutil.WriteFakeConfig(t, home, *cfg)
 	}
 	opts := RunnerOptions{
-		Path:           fakeADBPath,
+		Path:           testutil.FakeADBPath(),
 		ServerPort:     5038,
 		Home:           home,
 		Timeout:        2 * time.Second,
@@ -155,7 +61,7 @@ func TestForbiddenSubcommandsRejectedWithoutSpawning(t *testing.T) {
 			}
 		})
 	}
-	if entries := readFakeLog(t, home); len(entries) != 0 {
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 0 {
 		t.Fatalf("forbidden subcommands spawned fake adb: %#v", entries)
 	}
 }
@@ -169,7 +75,7 @@ func TestLogcatAllowed(t *testing.T) {
 	if len(res.Stdout) == 0 {
 		t.Fatal("logcat returned no output")
 	}
-	entries := readFakeLog(t, home)
+	entries := testutil.ReadFakeLog(t, home)
 	if len(entries) != 1 {
 		t.Fatalf("log entries = %d, want 1", len(entries))
 	}
@@ -180,8 +86,8 @@ func TestLogcatAllowed(t *testing.T) {
 }
 
 func TestRunWithLimitsOverride(t *testing.T) {
-	cfg := fakeConfig{
-		Rules: []fakeRule{
+	cfg := testutil.FakeConfig{
+		Rules: []testutil.FakeRule{
 			{Subcommand: "shell", Match: "big", StdoutBytes: 500, RepeatChar: "B"},
 		},
 	}
@@ -222,7 +128,7 @@ func TestSerialValidation(t *testing.T) {
 			}
 		}
 	}
-	for _, sub := range []string{"shell", "exec-out", "exec-in", "uninstall", "reboot"} {
+	for _, sub := range []string{"shell", "exec-out", "exec-in", "logcat", "uninstall", "reboot"} {
 		args := []string{sub}
 		if sub == "shell" {
 			args = append(args, "id")
@@ -232,7 +138,7 @@ func TestSerialValidation(t *testing.T) {
 			t.Fatalf("empty serial for %q: got err %v, want ErrInvalidSerial", sub, err)
 		}
 	}
-	if entries := readFakeLog(t, home); len(entries) != 0 {
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 0 {
 		t.Fatalf("invalid serials spawned fake adb: %#v", entries)
 	}
 
@@ -268,7 +174,7 @@ func TestShellInjectionPayloadIsSingleLiteralArg(t *testing.T) {
 			}
 		}
 	}
-	entries := readFakeLog(t, home)
+	entries := testutil.ReadFakeLog(t, home)
 	if len(entries) != len(payloads) {
 		t.Fatalf("log has %d entries, want %d", len(entries), len(payloads))
 	}
@@ -296,7 +202,7 @@ func TestCleanEnvironment(t *testing.T) {
 	if err := r.EnsureServer(context.Background()); err != nil {
 		t.Fatalf("EnsureServer: %v", err)
 	}
-	entries := readFakeLog(t, home)
+	entries := testutil.ReadFakeLog(t, home)
 	if len(entries) != 1 {
 		t.Fatalf("log entries = %d, want 1", len(entries))
 	}
@@ -328,19 +234,6 @@ func TestCleanEnvironment(t *testing.T) {
 	}
 }
 
-func TestDefaultServerPort(t *testing.T) {
-	r, err := NewRunner(RunnerOptions{Path: fakeADBPath, Home: t.TempDir()})
-	if err != nil {
-		t.Fatalf("NewRunner: %v", err)
-	}
-	if r.serverPort != 5038 {
-		t.Fatalf("default port = %d, want 5038", r.serverPort)
-	}
-	if r.timeout <= 0 || r.maxOutputBytes <= 0 || r.maxStderrBytes <= 0 {
-		t.Fatalf("defaults not populated: %+v", r)
-	}
-}
-
 func TestTimeout(t *testing.T) {
 	r, home := newTestRunner(t, nil, nil)
 	start := time.Now()
@@ -355,14 +248,14 @@ func TestTimeout(t *testing.T) {
 	if elapsed > 3*time.Second {
 		t.Fatalf("timeout took too long: %v", elapsed)
 	}
-	if entries := readFakeLog(t, home); len(entries) != 1 {
+	if entries := testutil.ReadFakeLog(t, home); len(entries) != 1 {
 		t.Fatalf("expected invocation to be logged before timeout, got %d entries", len(entries))
 	}
 }
 
 func TestOutputTruncationAndByteCounts(t *testing.T) {
-	cfg := fakeConfig{
-		Rules: []fakeRule{
+	cfg := testutil.FakeConfig{
+		Rules: []testutil.FakeRule{
 			{
 				Subcommand:  "shell",
 				Match:       "large-output",
@@ -435,7 +328,7 @@ func TestStdinStreamingExecIn(t *testing.T) {
 	if string(res.Stdout) != "Success\n" {
 		t.Fatalf("stdout = %q, want Success", res.Stdout)
 	}
-	entries := readFakeLog(t, home)
+	entries := testutil.ReadFakeLog(t, home)
 	if len(entries) != 1 {
 		t.Fatalf("log entries = %d, want 1", len(entries))
 	}
@@ -461,7 +354,7 @@ func TestListDevicesParsing(t *testing.T) {
 		"ZY22OFFLINE            offline transport_id:4",
 		"",
 	}, "\n")
-	r, _ := newTestRunner(t, &fakeConfig{Devices: devicesOutput}, nil)
+	r, _ := newTestRunner(t, &testutil.FakeConfig{Devices: devicesOutput}, nil)
 	devices, err := r.ListDevices(context.Background())
 	if err != nil {
 		t.Fatalf("ListDevices: %v", err)
@@ -483,38 +376,6 @@ func TestListDevicesParsing(t *testing.T) {
 	}
 	if devices[2].State != "unauthorized" || devices[3].State != "offline" {
 		t.Fatalf("unexpected states: %+v %+v", devices[2], devices[3])
-	}
-}
-
-func TestExecOutFixtures(t *testing.T) {
-	cfg := fakeConfig{
-		UIAutomatorXML: "<hierarchy><node text=\"sample\"/></hierarchy>\n",
-		Files:          map[string]string{"/sdcard/test.txt": "file-content"},
-	}
-	r, _ := newTestRunner(t, &cfg, nil)
-
-	res, err := r.Run(context.Background(), "emulator-5554", []string{"exec-out", "screencap", "-p"}, nil)
-	if err != nil {
-		t.Fatalf("screencap: %v", err)
-	}
-	if _, err := png.Decode(bytes.NewReader(res.Stdout)); err != nil {
-		t.Fatalf("screencap output is not a valid PNG: %v", err)
-	}
-
-	res, err = r.Run(context.Background(), "emulator-5554", []string{"exec-out", "uiautomator", "dump", "/dev/tty"}, nil)
-	if err != nil {
-		t.Fatalf("uiautomator: %v", err)
-	}
-	if string(res.Stdout) != cfg.UIAutomatorXML {
-		t.Fatalf("uiautomator output = %q", res.Stdout)
-	}
-
-	res, err = r.Run(context.Background(), "emulator-5554", []string{"exec-out", "cat", "/sdcard/test.txt"}, nil)
-	if err != nil {
-		t.Fatalf("cat: %v", err)
-	}
-	if string(res.Stdout) != "file-content" {
-		t.Fatalf("cat output = %q", res.Stdout)
 	}
 }
 

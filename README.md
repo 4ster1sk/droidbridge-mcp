@@ -69,7 +69,9 @@ sudo install -d -m 0750 /etc/droidbridge
 sudo cp packaging/config.example.json /etc/droidbridge/config.json
 # listen / allowedHosts / audit.dir などを編集
 sudo install -m 0600 /path/to/token /etc/droidbridge/token
-# サービスユーザーで動かす場合は所有者を合わせる:
+# サービスユーザーや droidbridge-view グループを使う場合は所有者を合わせる:
+# sudo chown root:droidbridge-view /etc/droidbridge /etc/droidbridge/config.json
+# sudo chmod 0640 /etc/droidbridge/config.json
 # sudo chown droidbridge:droidbridge /etc/droidbridge/token
 ```
 
@@ -327,8 +329,8 @@ sudo cp packaging/51-android.rules /etc/udev/rules.d/51-android.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 
-sudo install -d -m 0750 /etc/droidbridge
-sudo cp packaging/config.example.json /etc/droidbridge/config.json
+sudo install -d -m 0750 -o root -g droidbridge-view /etc/droidbridge
+sudo install -m 0640 -o root -g droidbridge-view packaging/config.example.json /etc/droidbridge/config.json
 # config.json を必要に応じて編集（audit.dir は例の時点で /var/lib/droidbridge/audit。ユニットの StateDirectory=/var/lib/droidbridge 配下）
 sudo /usr/local/bin/droidbridge token generate --out /etc/droidbridge/token
 sudo chown droidbridge:droidbridge /etc/droidbridge/token
@@ -344,7 +346,7 @@ sudo journalctl -u droidbridge -f
 
 systemd ユニットの主なサンドボックス設定:
 
-- `User=droidbridge`, `Group=droidbridge`, `SupplementaryGroups=plugdev`
+- `User=droidbridge`, `Group=droidbridge`, `SupplementaryGroups=plugdev droidbridge-view`
 - `StateDirectory=droidbridge`, `RuntimeDirectory=droidbridge`
 - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`
 - `CapabilityBoundingSet=`（ケーパビリティ全削除）

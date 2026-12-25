@@ -7,15 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,109 +23,11 @@ import (
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/audit"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/config"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/device"
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 )
 
-var fakeADBPath string
-
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "droidbridge-tools-fake-adb-")
-	if err != nil {
-		panic(err)
-	}
-	bin := filepath.Join(dir, "fake-adb")
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
-	}
-	cmd := exec.Command(goBin, "build", "-o", bin, ".")
-	cmd.Dir = filepath.Join("..", "..", "testdata", "fake-adb")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(dir)
-		panic("build fake-adb: " + err.Error() + "\n" + string(out))
-	}
-	fakeADBPath = bin
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
-}
-
-type fakeRule struct {
-	Subcommand  string   `json:"subcommand,omitempty"`
-	Match       string   `json:"match,omitempty"`
-	Args        []string `json:"args,omitempty"`
-	Stdout      string   `json:"stdout,omitempty"`
-	Stderr      string   `json:"stderr,omitempty"`
-	ExitCode    int      `json:"exitCode,omitempty"`
-	DelayMs     int      `json:"delayMs,omitempty"`
-	StdoutBytes int      `json:"stdoutBytes,omitempty"`
-	StderrBytes int      `json:"stderrBytes,omitempty"`
-	RepeatChar  string   `json:"repeatChar,omitempty"`
-	StdinEcho   bool     `json:"stdinEcho,omitempty"`
-}
-
-type fakeConfig struct {
-	Devices          string            `json:"devices,omitempty"`
-	PhysicalSize     string            `json:"physicalSize,omitempty"`
-	OverrideSize     string            `json:"overrideSize,omitempty"`
-	Battery          string            `json:"battery,omitempty"`
-	Packages         []string          `json:"packages,omitempty"`
-	Properties       map[string]string `json:"properties,omitempty"`
-	UIAutomatorXML   string            `json:"uiautomatorXml,omitempty"`
-	Logcat           string            `json:"logcat,omitempty"`
-	Files            map[string]string `json:"files,omitempty"`
-	ScreenshotBase64 string            `json:"screenshotBase64,omitempty"`
-	DelayMs          int               `json:"delayMs,omitempty"`
-	Rules            []fakeRule        `json:"rules,omitempty"`
-}
-
-type fakeLogEntry struct {
-	Args            []string          `json:"args"`
-	Serial          string            `json:"serial"`
-	Subcommand      string            `json:"subcommand"`
-	Env             map[string]string `json:"env"`
-	ADBServerSocket string            `json:"adbServerSocket"`
-	StdinBytes      int               `json:"stdinBytes"`
-	StdinSHA256     string            `json:"stdinSha256"`
-	StdinText       string            `json:"stdinText"`
-}
-
-const defaultDevices = `List of devices attached
-emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_7 device:panther transport_id:1
-R58M123456A            unauthorized usb:1-1 transport_id:3
-`
-
-func writeFakeConfig(t *testing.T, home string, cfg fakeConfig) {
-	t.Helper()
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal fake config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "fake-adb-config.json"), data, 0o600); err != nil {
-		t.Fatalf("write fake config: %v", err)
-	}
-}
-
-func readFakeLog(t *testing.T, home string) []fakeLogEntry {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(home, "fake-adb-log.jsonl"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		t.Fatalf("read fake log: %v", err)
-	}
-	var entries []fakeLogEntry
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry fakeLogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("decode fake log line %q: %v", line, err)
-		}
-		entries = append(entries, entry)
-	}
-	return entries
+	os.Exit(testutil.RunWithFakeADB(m))
 }
 
 type testEnv struct {
@@ -142,11 +41,11 @@ type testEnv struct {
 	serverSession *mcp.ServerSession
 }
 
-func newTestEnv(t *testing.T, mutateFake func(*fakeConfig), mutateCfg func(*config.Config)) *testEnv {
+func newTestEnv(t *testing.T, mutateFake func(*testutil.FakeConfig), mutateCfg func(*config.Config)) *testEnv {
 	t.Helper()
 	home := t.TempDir()
-	fc := fakeConfig{
-		Devices: defaultDevices,
+	fc := testutil.FakeConfig{
+		Devices: testutil.DefaultDevices,
 		Packages: []string{
 			"com.android.settings",
 			"com.example.app",
@@ -157,11 +56,11 @@ func newTestEnv(t *testing.T, mutateFake func(*fakeConfig), mutateCfg func(*conf
 	if mutateFake != nil {
 		mutateFake(&fc)
 	}
-	writeFakeConfig(t, home, fc)
+	testutil.WriteFakeConfig(t, home, fc)
 
 	auditDir := filepath.Join(t.TempDir(), "audit")
 	cfg := config.Default()
-	cfg.ADB.Path = fakeADBPath
+	cfg.ADB.Path = testutil.FakeADBPath()
 	cfg.ADB.ServerPort = 5038
 	cfg.Audit.Dir = auditDir
 	cfg.Audit.SaveScreenshots = true
@@ -179,7 +78,7 @@ func newTestEnv(t *testing.T, mutateFake func(*fakeConfig), mutateCfg func(*conf
 	}
 
 	runner, err := adb.NewRunner(adb.RunnerOptions{
-		Path:           fakeADBPath,
+		Path:           testutil.FakeADBPath(),
 		ServerPort:     5038,
 		Home:           home,
 		Timeout:        5 * time.Second,
@@ -259,54 +158,12 @@ func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	return ""
 }
 
-func auditRecords(t *testing.T, dir string) []audit.Record {
-	t.Helper()
-	records, err := audit.Query(dir, audit.QueryOptions{})
-	if err != nil {
-		t.Fatalf("audit.Query: %v", err)
-	}
-	return records
-}
-
-func rawAuditLog(t *testing.T, dir string) string {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, "audit-*.jsonl"))
-	if err != nil {
-		t.Fatalf("glob audit: %v", err)
-	}
-	var b strings.Builder
-	for _, path := range matches {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read audit file: %v", err)
-		}
-		b.Write(data)
-	}
-	return b.String()
-}
-
-func verifyAudit(t *testing.T, dir string) {
-	t.Helper()
-	results, err := audit.VerifyDir(dir)
-	if err != nil {
-		t.Fatalf("VerifyDir: %v", err)
-	}
-	if len(results) == 0 {
-		t.Fatal("VerifyDir found no audit files")
-	}
-	for _, r := range results {
-		if !r.OK {
-			t.Fatalf("audit file %s failed verification: %v", r.Name, r.Err)
-		}
-	}
-}
-
 func sha256Hex(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
-func assertNoForbiddenSubcommands(t *testing.T, entries []fakeLogEntry) {
+func assertNoForbiddenSubcommands(t *testing.T, entries []testutil.FakeLogEntry) {
 	t.Helper()
 	forbidden := map[string]bool{
 		"forward": true,
@@ -350,8 +207,8 @@ func TestRequestMetaContext(t *testing.T) {
 }
 
 func TestAllToolsRegisteredAndCallable(t *testing.T) {
-	env := newTestEnv(t, func(fc *fakeConfig) {
-		fc.UIAutomatorXML = `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node text="Hi"/></hierarchy>` + "\nUI hierchary dumped to: /dev/tty\n"
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
+		fc.UIAutomatorXML = `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node text="Hi"/></hierarchy>` + "\nUI hierchary dumped to: /dev/stdout\n"
 	}, func(cfg *config.Config) {
 		cfg.AllowDestructive = true
 	})
@@ -573,35 +430,36 @@ func TestAllToolsRegisteredAndCallable(t *testing.T) {
 	}
 
 	// Verify fake adb invocations.
-	entries := readFakeLog(t, env.home)
+	entries := testutil.ReadFakeLog(t, env.home)
 	if len(entries) == 0 {
 		t.Fatal("fake-adb log is empty")
 	}
 	assertNoForbiddenSubcommands(t, entries)
-	var sawInstall, sawPush bool
+	var sawInstall, sawPush, sawUIDump bool
 	for _, entry := range entries {
-		if entry.Subcommand == "exec-in" && strings.Contains(strings.Join(entry.Args, " "), "cmd package install -S") {
+		joined := strings.Join(entry.Args, " ")
+		if entry.Subcommand == "exec-out" && strings.Contains(joined, "uiautomator dump /dev/stdout") {
+			sawUIDump = true
+		}
+		if entry.Subcommand == "exec-in" && strings.Contains(joined, "cmd package install -S") {
 			sawInstall = true
 			if entry.StdinBytes != len(apkPayload) || entry.StdinSHA256 != sha256Hex(apkPayload) {
 				t.Fatalf("install_apk stdin mismatch: %+v", entry)
 			}
 		}
-		if entry.Subcommand == "exec-in" && strings.Contains(strings.Join(entry.Args, " "), "sh -c") {
+		if entry.Subcommand == "exec-in" && strings.Contains(joined, "cat > '/sdcard/upload.bin'") {
 			sawPush = true
 			if entry.StdinBytes != len(pushPayload) || entry.StdinSHA256 != sha256Hex(pushPayload) {
 				t.Fatalf("push_file stdin mismatch: %+v", entry)
 			}
-			if !strings.Contains(strings.Join(entry.Args, " "), "cat > '/sdcard/upload.bin'") {
-				t.Fatalf("push_file script mismatch: %#v", entry.Args)
-			}
 		}
 	}
-	if !sawInstall || !sawPush {
-		t.Fatalf("missing streaming invocations: install=%v push=%v", sawInstall, sawPush)
+	if !sawInstall || !sawPush || !sawUIDump {
+		t.Fatalf("missing invocations: install=%v push=%v ui_dump=%v", sawInstall, sawPush, sawUIDump)
 	}
 
 	// Verify audit log contents and hash chain.
-	records := auditRecords(t, env.auditDir)
+	records := testutil.AuditRecords(t, env.auditDir)
 	if len(records) == 0 {
 		t.Fatal("audit log has no records")
 	}
@@ -625,7 +483,7 @@ func TestAllToolsRegisteredAndCallable(t *testing.T) {
 			t.Errorf("audit log missing record for tool %s", name)
 		}
 	}
-	raw := rawAuditLog(t, env.auditDir)
+	raw := testutil.RawAuditLog(t, env.auditDir)
 	if strings.Contains(raw, apkBase64) {
 		t.Fatal("audit log contains raw apkBase64 payload")
 	}
@@ -635,7 +493,7 @@ func TestAllToolsRegisteredAndCallable(t *testing.T) {
 	if strings.Contains(raw, "975310") {
 		t.Fatal("audit log contains raw pairing code")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestWirelessValidationAndPairRedaction(t *testing.T) {
@@ -663,7 +521,7 @@ func TestWirelessValidationAndPairRedaction(t *testing.T) {
 	for _, code := range badCodes {
 		env.callError("pair_wireless", map[string]any{"address": "192.168.1.42:5555", "code": code})
 	}
-	if entries := readFakeLog(t, env.home); len(entries) != 0 {
+	if entries := testutil.ReadFakeLog(t, env.home); len(entries) != 0 {
 		t.Fatalf("rejected wireless calls invoked adb: %#v", entries)
 	}
 
@@ -680,10 +538,10 @@ func TestWirelessValidationAndPairRedaction(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("pair_wireless failed: %s", resultText(t, res))
 	}
-	if raw := rawAuditLog(t, env.auditDir); strings.Contains(raw, code) {
+	if raw := testutil.RawAuditLog(t, env.auditDir); strings.Contains(raw, code) {
 		t.Fatalf("raw audit log contains pairing code %s", code)
 	}
-	records := auditRecords(t, env.auditDir)
+	records := testutil.AuditRecords(t, env.auditDir)
 	var pairRec *audit.Record
 	for i := range records {
 		if records[i].Tool == "pair_wireless" && records[i].Result == "ok" {
@@ -710,9 +568,9 @@ func TestWirelessValidationAndPairRedaction(t *testing.T) {
 	}
 
 	// Ensure a failing adb pair response also cannot leak the code into audit.
-	writeFakeConfig(t, env.home, fakeConfig{
-		Devices: defaultDevices,
-		Rules: []fakeRule{{
+	testutil.WriteFakeConfig(t, env.home, testutil.FakeConfig{
+		Devices: testutil.DefaultDevices,
+		Rules: []testutil.FakeRule{{
 			Subcommand: "pair",
 			Stdout:     "failed pairing 112233\n",
 			Stderr:     "bad code 112233\n",
@@ -720,10 +578,10 @@ func TestWirelessValidationAndPairRedaction(t *testing.T) {
 		}},
 	})
 	env.callError("pair_wireless", map[string]any{"address": "192.168.1.42:5555", "code": "112233"})
-	if raw := rawAuditLog(t, env.auditDir); strings.Contains(raw, "112233") {
+	if raw := testutil.RawAuditLog(t, env.auditDir); strings.Contains(raw, "112233") {
 		t.Fatal("raw audit log leaks pairing code from failed pair call")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestPullFileQuotesDevicePath(t *testing.T) {
@@ -733,7 +591,7 @@ func TestPullFileQuotesDevicePath(t *testing.T) {
 		"/sdcard/o'neil.txt": "single-quote",
 	}
 	paths := []string{"/sdcard/a b;id", "/sdcard/x$(id)", "/sdcard/o'neil.txt"}
-	env := newTestEnv(t, func(fc *fakeConfig) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
 		fc.Files = files
 	}, nil)
 
@@ -761,7 +619,7 @@ func TestPullFileQuotesDevicePath(t *testing.T) {
 	}
 
 	var catArgs []string
-	for _, entry := range readFakeLog(t, env.home) {
+	for _, entry := range testutil.ReadFakeLog(t, env.home) {
 		if entry.Subcommand != "exec-out" {
 			continue
 		}
@@ -789,7 +647,7 @@ func TestPullFileQuotesDevicePath(t *testing.T) {
 			t.Fatalf("exec-out cat arg for %q = %q, want %q", path, catArgs[i], want)
 		}
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestDestructivePermissions(t *testing.T) {
@@ -799,10 +657,10 @@ func TestDestructivePermissions(t *testing.T) {
 	denied.callError("uninstall_app", map[string]any{"package": "com.example.app"})
 	denied.callError("reboot", map[string]any{})
 	denied.callError("reboot", map[string]any{"mode": "bootloader"})
-	if entries := readFakeLog(t, denied.home); len(entries) != 0 {
+	if entries := testutil.ReadFakeLog(t, denied.home); len(entries) != 0 {
 		t.Fatalf("denied destructive calls invoked adb: %#v", entries)
 	}
-	records := auditRecords(t, denied.auditDir)
+	records := testutil.AuditRecords(t, denied.auditDir)
 	if len(records) != 3 {
 		t.Fatalf("denied audit records = %d, want 3", len(records))
 	}
@@ -814,7 +672,7 @@ func TestDestructivePermissions(t *testing.T) {
 			t.Errorf("record %s missing denial error", rec.Tool)
 		}
 	}
-	verifyAudit(t, denied.auditDir)
+	testutil.VerifyAudit(t, denied.auditDir)
 
 	allowed := newTestEnv(t, nil, func(cfg *config.Config) {
 		cfg.AllowDestructive = true
@@ -827,14 +685,14 @@ func TestDestructivePermissions(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("allowed reboot failed: %s", resultText(t, res))
 	}
-	for _, rec := range auditRecords(t, allowed.auditDir) {
+	for _, rec := range testutil.AuditRecords(t, allowed.auditDir) {
 		if rec.Result != "ok" {
 			t.Errorf("allowed record %s result = %q, want ok", rec.Tool, rec.Result)
 		}
 	}
 	sawUninstall := false
 	sawRecovery := false
-	for _, entry := range readFakeLog(t, allowed.home) {
+	for _, entry := range testutil.ReadFakeLog(t, allowed.home) {
 		if entry.Subcommand == "uninstall" {
 			sawUninstall = true
 		}
@@ -845,7 +703,7 @@ func TestDestructivePermissions(t *testing.T) {
 	if !sawUninstall || !sawRecovery {
 		t.Fatalf("allowed destructive adb calls missing: uninstall=%v recovery=%v", sawUninstall, sawRecovery)
 	}
-	verifyAudit(t, allowed.auditDir)
+	testutil.VerifyAudit(t, allowed.auditDir)
 }
 
 func TestPathValidationAndNoHostTempFiles(t *testing.T) {
@@ -864,7 +722,7 @@ func TestPathValidationAndNoHostTempFiles(t *testing.T) {
 		})
 		env.callError("pull_file", map[string]any{"devicePath": path})
 	}
-	if entries := readFakeLog(t, env.home); len(entries) != 0 {
+	if entries := testutil.ReadFakeLog(t, env.home); len(entries) != 0 {
 		t.Fatalf("rejected paths invoked adb: %#v", entries)
 	}
 
@@ -908,11 +766,11 @@ func TestPathValidationAndNoHostTempFiles(t *testing.T) {
 		}
 	}
 
-	entries := readFakeLog(t, env.home)
+	entries := testutil.ReadFakeLog(t, env.home)
 	assertNoForbiddenSubcommands(t, entries)
 	var sawPush, sawInstall bool
 	for _, entry := range entries {
-		if entry.Subcommand == "exec-in" && strings.Contains(strings.Join(entry.Args, " "), "sh -c") {
+		if entry.Subcommand == "exec-in" && strings.Contains(strings.Join(entry.Args, " "), "cat > '/sdcard/upload.bin'") {
 			sawPush = true
 			if entry.StdinText != string(pushPayload) || entry.StdinBytes != len(pushPayload) {
 				t.Fatalf("push stdin mismatch: %+v", entry)
@@ -928,11 +786,11 @@ func TestPathValidationAndNoHostTempFiles(t *testing.T) {
 	if !sawPush || !sawInstall {
 		t.Fatalf("missing streaming calls: push=%v install=%v", sawPush, sawInstall)
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestTransferLimits(t *testing.T) {
-	env := newTestEnv(t, func(fc *fakeConfig) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
 		fc.Files = map[string]string{
 			"/sdcard/big.txt":  "file-content",
 			"/sdcard/four.txt": "abcd",
@@ -969,7 +827,7 @@ func TestTransferLimits(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("install_apk within limit failed: %s", resultText(t, res))
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestShellLiteralArguments(t *testing.T) {
@@ -986,8 +844,8 @@ func TestShellLiteralArguments(t *testing.T) {
 			t.Fatalf("shell %q failed: %s", payload, resultText(t, res))
 		}
 	}
-	var shellEntries []fakeLogEntry
-	for _, entry := range readFakeLog(t, env.home) {
+	var shellEntries []testutil.FakeLogEntry
+	for _, entry := range testutil.ReadFakeLog(t, env.home) {
 		if entry.Subcommand == "shell" {
 			shellEntries = append(shellEntries, entry)
 		}
@@ -1007,12 +865,12 @@ func TestShellLiteralArguments(t *testing.T) {
 			}
 		}
 	}
-	assertNoForbiddenSubcommands(t, readFakeLog(t, env.home))
-	verifyAudit(t, env.auditDir)
+	assertNoForbiddenSubcommands(t, testutil.ReadFakeLog(t, env.home))
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestTouchBounds(t *testing.T) {
-	env := newTestEnv(t, func(fc *fakeConfig) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
 		fc.PhysicalSize = "100x200"
 	}, nil)
 
@@ -1023,7 +881,7 @@ func TestTouchBounds(t *testing.T) {
 	env.callError("swipe", map[string]any{"x1": 0, "y1": 0, "x2": 100, "y2": 0})
 	env.callError("swipe", map[string]any{"x1": -1, "y1": 0, "x2": 10, "y2": 10})
 
-	for _, entry := range readFakeLog(t, env.home) {
+	for _, entry := range testutil.ReadFakeLog(t, env.home) {
 		joined := strings.Join(entry.Args, " ")
 		if strings.Contains(joined, "input tap") || strings.Contains(joined, "input swipe") {
 			t.Fatalf("out-of-bounds call invoked input command: %#v", entry)
@@ -1042,7 +900,7 @@ func TestTouchBounds(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("valid swipe failed: %s", resultText(t, res))
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func makeNoisePNG(t *testing.T, width, height int) []byte {
@@ -1072,7 +930,7 @@ func TestScreenshotDownscaleAndFormats(t *testing.T) {
 	if len(rawPNG) <= 4096 {
 		t.Fatalf("test PNG unexpectedly small: %d bytes", len(rawPNG))
 	}
-	env := newTestEnv(t, func(fc *fakeConfig) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
 		fc.ScreenshotBase64 = base64.StdEncoding.EncodeToString(rawPNG)
 	}, nil)
 
@@ -1155,7 +1013,7 @@ func TestScreenshotDownscaleAndFormats(t *testing.T) {
 		t.Fatalf("jpeg capture not saved at %s: %v", capturePath, err)
 	}
 
-	records := auditRecords(t, env.auditDir)
+	records := testutil.AuditRecords(t, env.auditDir)
 	var screenshotRecords []audit.Record
 	for _, rec := range records {
 		if rec.Tool == "screenshot" {
@@ -1168,9 +1026,116 @@ func TestScreenshotDownscaleAndFormats(t *testing.T) {
 	if screenshotRecords[0].ScreenshotSHA256 != wantSHA || screenshotRecords[1].ScreenshotSHA256 != wantJPEGSHA {
 		t.Fatalf("screenshot audit sha mismatch: %+v", screenshotRecords)
 	}
-	raw := rawAuditLog(t, env.auditDir)
+	raw := testutil.RawAuditLog(t, env.auditDir)
 	if strings.Contains(raw, base64.StdEncoding.EncodeToString(imageContent.Data)) {
 		t.Fatal("audit log contains raw screenshot base64")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
+}
+
+func TestPullFileSuppressesAuditPreview(t *testing.T) {
+	const secretBody = "TOP-SECRET-FILE-BODY-DO-NOT-AUDIT"
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
+		fc.Files = map[string]string{"/sdcard/secret.txt": secretBody}
+	}, nil)
+
+	res := env.call("pull_file", map[string]any{"devicePath": "/sdcard/secret.txt"})
+	if res.IsError {
+		t.Fatalf("pull_file failed: %s", resultText(t, res))
+	}
+	records := testutil.AuditRecords(t, env.auditDir)
+	if len(records) != 1 {
+		t.Fatalf("audit records = %d, want 1", len(records))
+	}
+	if records[0].StdoutPreview != "" {
+		t.Fatalf("pull_file audit StdoutPreview = %q, want empty", records[0].StdoutPreview)
+	}
+	if raw := testutil.RawAuditLog(t, env.auditDir); strings.Contains(raw, secretBody) {
+		t.Fatal("audit log leaked pull_file body")
+	}
+	testutil.VerifyAudit(t, env.auditDir)
+}
+
+func TestInstallAPKExitZeroFailureIsError(t *testing.T) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
+		fc.Rules = []testutil.FakeRule{{
+			Subcommand: "exec-in",
+			Match:      "cmd package install",
+			Stdout:     "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\n",
+			ExitCode:   0,
+		}}
+	}, nil)
+
+	res := env.callError("install_apk", map[string]any{
+		"apkBase64": base64.StdEncoding.EncodeToString([]byte("apk-bytes")),
+	})
+	if !strings.Contains(resultText(t, res), "INSTALL_FAILED_VERSION_DOWNGRADE") {
+		t.Fatalf("unexpected error text: %s", resultText(t, res))
+	}
+	testutil.VerifyAudit(t, env.auditDir)
+}
+
+func TestShellNonZeroExitReturnsStructuredResult(t *testing.T) {
+	env := newTestEnv(t, func(fc *testutil.FakeConfig) {
+		fc.Rules = []testutil.FakeRule{{
+			Subcommand: "shell",
+			Match:      "false",
+			Stdout:     "partial output\n",
+			Stderr:     "failed\n",
+			ExitCode:   42,
+		}}
+	}, nil)
+
+	res := env.callError("shell", map[string]any{"command": "false"})
+	var out shellResult
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatalf("decode shellResult: %v", err)
+	}
+	if out.ExitCode != 42 || out.Stdout != "partial output\n" || out.Stderr != "failed\n" {
+		t.Fatalf("unexpected shellResult: %+v", out)
+	}
+	testutil.VerifyAudit(t, env.auditDir)
+}
+
+func TestToolInputValidationAndOptions(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+
+	// input_text: control characters and > 1024 runes rejected.
+	env.callError("input_text", map[string]any{"text": ""})
+	env.callError("input_text", map[string]any{"text": "line1\nline2"})
+	env.callError("input_text", map[string]any{"text": "bad\x00char"})
+	env.callError("input_text", map[string]any{"text": strings.Repeat("a", maxInputTextRunes+1)})
+
+	// key_event: disallowed key rejected.
+	env.callError("key_event", map[string]any{"key": "NOT_A_KEY"})
+	env.callError("key_event", map[string]any{"key": "HOME;id"})
+
+	// logcat: invalid lines, tag, and level rejected.
+	env.callError("logcat", map[string]any{"lines": 0})
+	env.callError("logcat", map[string]any{"lines": 5001})
+	env.callError("logcat", map[string]any{"tag": "bad tag!"})
+	env.callError("logcat", map[string]any{"level": "X"})
+
+	// screenshot: invalid maxWidth, format, quality rejected.
+	env.callError("screenshot", map[string]any{"maxWidth": 32})
+	env.callError("screenshot", map[string]any{"maxWidth": 8192})
+	env.callError("screenshot", map[string]any{"format": "gif"})
+	env.callError("screenshot", map[string]any{"quality": 0})
+	env.callError("screenshot", map[string]any{"quality": 101})
+
+	// list_packages with thirdPartyOnly=true passes -3 to pm list packages.
+	res := env.call("list_packages", map[string]any{"thirdPartyOnly": true})
+	if res.IsError {
+		t.Fatalf("list_packages thirdPartyOnly failed: %s", resultText(t, res))
+	}
+	sawThirdPartyFlag := false
+	for _, entry := range testutil.ReadFakeLog(t, env.home) {
+		if entry.Subcommand == "shell" && strings.Contains(strings.Join(entry.Args, " "), "pm list packages -3") {
+			sawThirdPartyFlag = true
+		}
+	}
+	if !sawThirdPartyFlag {
+		t.Fatal("list_packages with thirdPartyOnly=true did not pass -3")
+	}
+	testutil.VerifyAudit(t, env.auditDir)
 }

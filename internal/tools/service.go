@@ -119,6 +119,12 @@ func (r *callRecorder) setScreenshotSHA256(hash string) {
 	r.mu.Unlock()
 }
 
+func (r *callRecorder) setSuppressPreview() {
+	r.mu.Lock()
+	r.suppressPreview = true
+	r.mu.Unlock()
+}
+
 func (r *callRecorder) setError(err error) {
 	r.mu.Lock()
 	r.opErr = err

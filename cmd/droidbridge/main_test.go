@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +13,12 @@ import (
 
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/audit"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/config"
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(testutil.RunWithFakeADB(m))
+}
 
 func runCLI(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
@@ -235,5 +242,161 @@ func TestStdioProxyRejectsTokenFlag(t *testing.T) {
 	}
 	if strings.Contains(stdout, "supersecrettoken12345") || strings.Contains(stderr, "supersecrettoken12345") {
 		t.Fatal("--token value was echoed in output")
+	}
+}
+
+func writeFakeADBConfigFile(t *testing.T, stateDir string, fc testutil.FakeConfig) string {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	adbHome := filepath.Join(stateDir, "droidbridge", "adb")
+	if err := os.MkdirAll(adbHome, 0o700); err != nil {
+		t.Fatalf("mkdir adb home: %v", err)
+	}
+	testutil.WriteFakeConfig(t, adbHome, fc)
+
+	cfg := config.Default()
+	cfg.ADB.Path = testutil.FakeADBPath()
+	cfg.Audit.Dir = filepath.Join(stateDir, "audit")
+	cfg.Viewer.AdminSocket = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate config: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	cfgPath := filepath.Join(stateDir, "config.json")
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return cfgPath
+}
+
+func TestParsePositionalFlags(t *testing.T) {
+	pos, cfgPath, port, help, err := parsePositionalFlags([]string{"192.168.1.42:5555", "-adb-port=5040", "--config=/tmp/c.json"})
+	if err != nil {
+		t.Fatalf("parsePositionalFlags: %v", err)
+	}
+	if help || len(pos) != 1 || pos[0] != "192.168.1.42:5555" || cfgPath != "/tmp/c.json" || port != 5040 {
+		t.Fatalf("unexpected parse result: pos=%v cfg=%q port=%d help=%v", pos, cfgPath, port, help)
+	}
+	if _, _, _, _, err := parsePositionalFlags([]string{"-adb-port=notanumber"}); err == nil {
+		t.Fatal("invalid -adb-port= should fail")
+	}
+}
+
+func TestDevicesConnectAndPairCommands(t *testing.T) {
+	t.Run("devices lists connected devices", func(t *testing.T) {
+		cfgPath := writeFakeADBConfigFile(t, t.TempDir(), testutil.FakeConfig{Devices: testutil.DefaultDevices})
+		code, stdout, stderr := runCLI(t, "devices", "--config", cfgPath)
+		if code != 0 {
+			t.Fatalf("devices failed: code=%d stderr=%s", code, stderr)
+		}
+		if !strings.Contains(stdout, "emulator-5554") || !strings.Contains(stdout, "SERIAL") {
+			t.Fatalf("unexpected devices output: %s", stdout)
+		}
+	})
+
+	t.Run("connect succeeds and rejects bad address", func(t *testing.T) {
+		cfgPath := writeFakeADBConfigFile(t, t.TempDir(), testutil.FakeConfig{})
+		code, stdout, stderr := runCLI(t, "connect", "192.168.1.42:5555", "--config", cfgPath)
+		if code != 0 {
+			t.Fatalf("connect failed: code=%d stderr=%s", code, stderr)
+		}
+		if !strings.Contains(stdout, "connected to 192.168.1.42:5555") {
+			t.Fatalf("unexpected connect output: %s", stdout)
+		}
+		code, _, _ = runCLI(t, "connect", "not-an-ip:5555", "--config", cfgPath)
+		if code == 0 {
+			t.Fatal("connect accepted hostname instead of IP literal")
+		}
+	})
+
+	t.Run("pair succeeds and redacts code on failure", func(t *testing.T) {
+		cfgPath := writeFakeADBConfigFile(t, t.TempDir(), testutil.FakeConfig{})
+		code, stdout, stderr := runCLI(t, "pair", "192.168.1.42:37000", "123456", "--config", cfgPath)
+		if code != 0 {
+			t.Fatalf("pair failed: code=%d stderr=%s", code, stderr)
+		}
+		if !strings.Contains(stdout, "Successfully paired") {
+			t.Fatalf("unexpected pair output: %s", stdout)
+		}
+
+		failCfg := writeFakeADBConfigFile(t, t.TempDir(), testutil.FakeConfig{
+			Rules: []testutil.FakeRule{{
+				Subcommand: "pair",
+				Stdout:     "failed pairing 987654\n",
+				Stderr:     "bad code 987654\n",
+				ExitCode:   1,
+			}},
+		})
+		code, stdout, stderr = runCLI(t, "pair", "192.168.1.42:37000", "987654", "--config", failCfg)
+		if code == 0 {
+			t.Fatal("expected pair failure")
+		}
+		if strings.Contains(stdout, "987654") || strings.Contains(stderr, "987654") {
+			t.Fatalf("pair failure leaked pairing code: stdout=%q stderr=%q", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "[REDACTED]") {
+			t.Fatalf("pair failure should contain [REDACTED]: stderr=%q", stderr)
+		}
+	})
+}
+
+func TestStdioProxyTokenSources(t *testing.T) {
+	// Missing token in both env and --token-file fails.
+	t.Setenv("DROIDBRIDGE_TOKEN", "")
+	if code, _, _ := runCLI(t, "stdio-proxy", "--url", "http://127.0.0.1:1/mcp"); code == 0 {
+		t.Fatal("stdio-proxy succeeded without token")
+	}
+
+	// Short token in DROIDBRIDGE_TOKEN fails.
+	t.Setenv("DROIDBRIDGE_TOKEN", "short")
+	if code, _, _ := runCLI(t, "stdio-proxy", "--url", "http://127.0.0.1:1/mcp"); code == 0 {
+		t.Fatal("stdio-proxy accepted short DROIDBRIDGE_TOKEN")
+	}
+
+	// Missing --token-file fails.
+	if code, _, _ := runCLI(t, "stdio-proxy", "--url", "http://127.0.0.1:1/mcp", "--token-file", filepath.Join(t.TempDir(), "missing")); code == 0 {
+		t.Fatal("stdio-proxy accepted missing --token-file")
+	}
+
+	// Valid --token-file and DROIDBRIDGE_TOKEN exit cleanly on stdin EOF.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	const validToken = "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(tokenPath, []byte(validToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origStdin := os.Stdin
+	defer func() { os.Stdin = origStdin }()
+
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+	}{
+		{"token-file", "", []string{"stdio-proxy", "--url", ts.URL + "/mcp", "--token-file", tokenPath}},
+		{"env-var", validToken, []string{"stdio-proxy", "--url", ts.URL + "/mcp"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = w.Close()
+			os.Stdin = r
+			defer r.Close()
+			t.Setenv("DROIDBRIDGE_TOKEN", tc.env)
+			code, _, stderr := runCLI(t, tc.args...)
+			if code != 0 {
+				t.Fatalf("stdio-proxy (%s) failed: code=%d stderr=%s", tc.name, code, stderr)
+			}
+		})
 	}
 }

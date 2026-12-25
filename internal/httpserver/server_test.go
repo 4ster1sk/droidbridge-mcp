@@ -18,9 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,65 +30,17 @@ import (
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/audit"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/config"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/device"
+	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/testutil"
 	"git.tomadoi.com/4sterisk/droidbridge-mcp/internal/tools"
 )
-
-var fakeADBPath string
 
 const (
 	testToken  = "test-bearer-token-0123456789-SECRET"
 	wrongToken = "wrong-bearer-token-9876543210-LEAKCHECK"
 )
 
-const defaultDevices = `List of devices attached
-emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_7 device:panther transport_id:1
-R58M123456A            unauthorized usb:1-1 transport_id:3
-`
-
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "droidbridge-httpserver-fake-adb-")
-	if err != nil {
-		panic(err)
-	}
-	bin := filepath.Join(dir, "fake-adb")
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		goBin = filepath.Join(runtime.GOROOT(), "bin", "go")
-	}
-	cmd := exec.Command(goBin, "build", "-o", bin, ".")
-	cmd.Dir = filepath.Join("..", "..", "testdata", "fake-adb")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(dir)
-		panic("build fake-adb: " + err.Error() + "\n" + string(out))
-	}
-	fakeADBPath = bin
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
-}
-
-type fakeConfig struct {
-	Devices          string            `json:"devices,omitempty"`
-	PhysicalSize     string            `json:"physicalSize,omitempty"`
-	Battery          string            `json:"battery,omitempty"`
-	Packages         []string          `json:"packages,omitempty"`
-	Properties       map[string]string `json:"properties,omitempty"`
-	UIAutomatorXML   string            `json:"uiautomatorXml,omitempty"`
-	Logcat           string            `json:"logcat,omitempty"`
-	Files            map[string]string `json:"files,omitempty"`
-	ScreenshotBase64 string            `json:"screenshotBase64,omitempty"`
-	DelayMs          int               `json:"delayMs,omitempty"`
-}
-
-func writeFakeConfig(t *testing.T, home string, fc fakeConfig) {
-	t.Helper()
-	data, err := json.Marshal(fc)
-	if err != nil {
-		t.Fatalf("marshal fake config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "fake-adb-config.json"), data, 0o600); err != nil {
-		t.Fatalf("write fake config: %v", err)
-	}
+	os.Exit(testutil.RunWithFakeADB(m))
 }
 
 type testRuntime struct {
@@ -101,17 +51,17 @@ type testRuntime struct {
 	auditDir string
 }
 
-func newTestRuntime(t *testing.T, fc fakeConfig, mutateCfg func(*config.Config)) *testRuntime {
+func newTestRuntime(t *testing.T, fc testutil.FakeConfig, mutateCfg func(*config.Config)) *testRuntime {
 	t.Helper()
 	home := t.TempDir()
 	if fc.Devices == "" {
-		fc.Devices = defaultDevices
+		fc.Devices = testutil.DefaultDevices
 	}
-	writeFakeConfig(t, home, fc)
+	testutil.WriteFakeConfig(t, home, fc)
 
 	auditDir := filepath.Join(t.TempDir(), "audit")
 	cfg := config.Default()
-	cfg.ADB.Path = fakeADBPath
+	cfg.ADB.Path = testutil.FakeADBPath()
 	cfg.Audit.Dir = auditDir
 	cfg.Wireless.AllowCIDRs = []string{"192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"}
 	cfg.Limits.MaxOutputBytes = 1 << 20
@@ -120,7 +70,7 @@ func newTestRuntime(t *testing.T, fc fakeConfig, mutateCfg func(*config.Config))
 	}
 
 	runner, err := adb.NewRunner(adb.RunnerOptions{
-		Path:           fakeADBPath,
+		Path:           testutil.FakeADBPath(),
 		ServerPort:     5038,
 		Home:           home,
 		Timeout:        5 * time.Second,
@@ -157,7 +107,7 @@ type httpTestEnv struct {
 	url    string
 }
 
-func newHTTPTestEnv(t *testing.T, fc fakeConfig, mutateCfg func(*config.Config)) *httpTestEnv {
+func newHTTPTestEnv(t *testing.T, fc testutil.FakeConfig, mutateCfg func(*config.Config)) *httpTestEnv {
 	t.Helper()
 	rt := newTestRuntime(t, fc, mutateCfg)
 	ts := httptest.NewUnstartedServer(http.NotFoundHandler())
@@ -263,50 +213,8 @@ func resultText(t *testing.T, res *mcp.CallToolResult) string {
 	return ""
 }
 
-func auditRecords(t *testing.T, dir string) []audit.Record {
-	t.Helper()
-	records, err := audit.Query(dir, audit.QueryOptions{})
-	if err != nil {
-		t.Fatalf("audit.Query: %v", err)
-	}
-	return records
-}
-
-func rawAuditLog(t *testing.T, dir string) string {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, "audit-*.jsonl"))
-	if err != nil {
-		t.Fatalf("glob audit: %v", err)
-	}
-	var b strings.Builder
-	for _, path := range matches {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read audit file: %v", err)
-		}
-		b.Write(data)
-	}
-	return b.String()
-}
-
-func verifyAudit(t *testing.T, dir string) {
-	t.Helper()
-	results, err := audit.VerifyDir(dir)
-	if err != nil {
-		t.Fatalf("VerifyDir: %v", err)
-	}
-	if len(results) == 0 {
-		t.Fatal("VerifyDir found no audit files")
-	}
-	for _, r := range results {
-		if !r.OK {
-			t.Fatalf("audit file %s failed verification: %v", r.Name, r.Err)
-		}
-	}
-}
-
 func TestHostOriginAndAuthValidation(t *testing.T) {
-	env := newHTTPTestEnv(t, fakeConfig{}, nil)
+	env := newHTTPTestEnv(t, testutil.FakeConfig{}, nil)
 
 	// Missing Bearer token -> 401.
 	resp, _ := env.rawRequest(http.MethodPost, "/mcp", []byte(`{}`), func(req *http.Request) {
@@ -388,7 +296,7 @@ func TestHostOriginAndAuthValidation(t *testing.T) {
 		t.Fatalf("unknown path status = %d, want 404", resp.StatusCode)
 	}
 
-	records := auditRecords(t, env.auditDir)
+	records := testutil.AuditRecords(t, env.auditDir)
 	var authFailed, hostRejected int
 	for _, rec := range records {
 		switch rec.Event {
@@ -416,18 +324,18 @@ func TestHostOriginAndAuthValidation(t *testing.T) {
 	if hostRejected != 4 {
 		t.Fatalf("host_rejected records = %d, want 4: %+v", hostRejected, records)
 	}
-	raw := rawAuditLog(t, env.auditDir)
+	raw := testutil.RawAuditLog(t, env.auditDir)
 	if strings.Contains(raw, testToken) {
 		t.Fatal("audit log leaked valid bearer token")
 	}
 	if strings.Contains(raw, wrongToken) {
 		t.Fatal("audit log leaked provided wrong bearer token")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestOversizedRequestBody(t *testing.T) {
-	env := newHTTPTestEnv(t, fakeConfig{}, func(cfg *config.Config) {
+	env := newHTTPTestEnv(t, testutil.FakeConfig{}, func(cfg *config.Config) {
 		cfg.Limits.MaxRequestBytes = 128
 	})
 	big := []byte(strings.Repeat("A", 512))
@@ -466,11 +374,11 @@ func TestOversizedRequestBody(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("healthz after oversized requests = %d, want 200", resp.StatusCode)
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func TestConcurrencyLimitReturns429(t *testing.T) {
-	env := newHTTPTestEnv(t, fakeConfig{DelayMs: 800}, func(cfg *config.Config) {
+	env := newHTTPTestEnv(t, testutil.FakeConfig{DelayMs: 800}, func(cfg *config.Config) {
 		cfg.Limits.MaxConcurrent = 1
 	})
 	session := env.connectMCP(t, "concurrency-client", "1.0.0")
@@ -530,7 +438,7 @@ func TestConcurrencyLimitReturns429(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("in-flight CallTool did not complete")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 type trackingReadCloser struct {
@@ -551,7 +459,7 @@ func (b *trackingReadCloser) Read(p []byte) (int, error) {
 func (b *trackingReadCloser) Close() error { return nil }
 
 func TestConcurrencyLimitRejectsBeforeReadingBody(t *testing.T) {
-	env := newHTTPTestEnv(t, fakeConfig{}, func(cfg *config.Config) {
+	env := newHTTPTestEnv(t, testutil.FakeConfig{}, func(cfg *config.Config) {
 		cfg.Limits.MaxConcurrent = 1
 	})
 
@@ -581,7 +489,7 @@ func TestConcurrencyLimitRejectsBeforeReadingBody(t *testing.T) {
 }
 
 func TestEndToEndStreamableHTTP(t *testing.T) {
-	env := newHTTPTestEnv(t, fakeConfig{}, nil)
+	env := newHTTPTestEnv(t, testutil.FakeConfig{}, nil)
 	session := env.connectMCP(t, "http-e2e-client", "1.2.3")
 
 	initRes := session.InitializeResult()
@@ -630,7 +538,7 @@ func TestEndToEndStreamableHTTP(t *testing.T) {
 		t.Fatalf("tap failed: %s", resultText(t, res))
 	}
 
-	records := auditRecords(t, env.auditDir)
+	records := testutil.AuditRecords(t, env.auditDir)
 	toolRecords := make(map[string]audit.Record)
 	for _, rec := range records {
 		if rec.Event != "tool_call" {
@@ -655,10 +563,10 @@ func TestEndToEndStreamableHTTP(t *testing.T) {
 			t.Errorf("missing audit record for tool %s", want)
 		}
 	}
-	if raw := rawAuditLog(t, env.auditDir); strings.Contains(raw, testToken) {
+	if raw := testutil.RawAuditLog(t, env.auditDir); strings.Contains(raw, testToken) {
 		t.Fatal("audit log leaked bearer token")
 	}
-	verifyAudit(t, env.auditDir)
+	testutil.VerifyAudit(t, env.auditDir)
 }
 
 func freeAddr(t *testing.T) string {
@@ -696,7 +604,7 @@ func waitForHealth(t *testing.T, client *http.Client, endpoint string) {
 }
 
 func TestListenAndServeGracefulShutdown(t *testing.T) {
-	rt := newTestRuntime(t, fakeConfig{}, nil)
+	rt := newTestRuntime(t, testutil.FakeConfig{}, nil)
 	addr := freeAddr(t)
 	cfg := rt.cfg
 	cfg.Listen = addr
@@ -726,7 +634,7 @@ func TestListenAndServeGracefulShutdown(t *testing.T) {
 		t.Fatal("ListenAndServe did not shut down")
 	}
 
-	records := auditRecords(t, rt.auditDir)
+	records := testutil.AuditRecords(t, rt.auditDir)
 	var sawStart, sawStop bool
 	for _, rec := range records {
 		switch rec.Event {
@@ -739,7 +647,7 @@ func TestListenAndServeGracefulShutdown(t *testing.T) {
 	if !sawStart || !sawStop {
 		t.Fatalf("missing server lifecycle audit records: start=%v stop=%v records=%+v", sawStart, sawStop, records)
 	}
-	verifyAudit(t, rt.auditDir)
+	testutil.VerifyAudit(t, rt.auditDir)
 }
 
 func writeTestCertificate(t *testing.T) (string, string) {
@@ -780,7 +688,7 @@ func writeTestCertificate(t *testing.T) (string, string) {
 
 func TestListenAndServeTLS(t *testing.T) {
 	certFile, keyFile := writeTestCertificate(t)
-	rt := newTestRuntime(t, fakeConfig{}, func(cfg *config.Config) {
+	rt := newTestRuntime(t, testutil.FakeConfig{}, func(cfg *config.Config) {
 		cfg.TLS.CertFile = certFile
 		cfg.TLS.KeyFile = keyFile
 	})
@@ -817,5 +725,57 @@ func TestListenAndServeTLS(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("TLS ListenAndServe did not shut down")
 	}
-	verifyAudit(t, rt.auditDir)
+	testutil.VerifyAudit(t, rt.auditDir)
+}
+
+func TestSessionTimeoutAndDenyAuditRateLimit(t *testing.T) {
+	if opts := newStreamableHTTPOptions(); opts.SessionTimeout <= 0 {
+		t.Fatalf("SessionTimeout = %v, want > 0", opts.SessionTimeout)
+	}
+
+	env := newHTTPTestEnv(t, testutil.FakeConfig{}, nil)
+	fixedNow := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	env.server.denyLimiter = &denyAuditLimiter{
+		tokens: denyAuditBurst,
+		last:   fixedNow,
+		now:    func() time.Time { return fixedNow },
+	}
+
+	const attempts = 50
+	for i := 0; i < attempts; i++ {
+		resp, _ := env.rawRequest(http.MethodPost, "/mcp", []byte(`{}`), func(req *http.Request) {
+			setMCPHeaders(req)
+			req.Header.Set("Authorization", "Bearer "+wrongToken)
+		})
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+
+	countAuthFailed := func() int {
+		n := 0
+		for _, rec := range testutil.AuditRecords(t, env.auditDir) {
+			if rec.Event == "auth_failed" {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countAuthFailed(); got != denyAuditBurst {
+		t.Fatalf("auth_failed audit count = %d, want exactly %d", got, denyAuditBurst)
+	}
+
+	// Advancing the clock by one refill interval permits one more audit entry.
+	fixedNow = fixedNow.Add(denyAuditRefill)
+	resp, _ := env.rawRequest(http.MethodPost, "/mcp", []byte(`{}`), func(req *http.Request) {
+		setMCPHeaders(req)
+		req.Header.Set("Authorization", "Bearer "+wrongToken)
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("post-refill status = %d, want 401", resp.StatusCode)
+	}
+	if got := countAuthFailed(); got != denyAuditBurst+1 {
+		t.Fatalf("post-refill auth_failed count = %d, want %d", got, denyAuditBurst+1)
+	}
+	testutil.VerifyAudit(t, env.auditDir)
 }

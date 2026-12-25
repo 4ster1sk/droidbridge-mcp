@@ -62,6 +62,7 @@ var serialRequiredSubcommands = map[string]bool{
 	"shell":     true,
 	"exec-out":  true,
 	"exec-in":   true,
+	"logcat":    true,
 	"uninstall": true,
 	"reboot":    true,
 }
@@ -136,7 +137,7 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 		return nil, fmt.Errorf("adb server port must be between 1 and 65535, got %d", opts.ServerPort)
 	}
 	if opts.Home == "" {
-		opts.Home = filepath.Join(os.TempDir(), "droidbridge-adb-home")
+		opts.Home = filepath.Join(os.TempDir(), fmt.Sprintf("droidbridge-adb-home-%d", os.Getuid()))
 	}
 	if strings.ContainsRune(opts.Home, 0) {
 		return nil, errors.New("adb home contains NUL byte")

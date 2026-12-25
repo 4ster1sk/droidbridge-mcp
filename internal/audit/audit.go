@@ -131,11 +131,6 @@ func NewFromConfig(cfg config.Config) (*Logger, error) {
 	return NewLogger(config.ResolveAuditDir(cfg), cfg)
 }
 
-// New is an alias for NewLogger.
-func New(dir string, cfg config.Config) (*Logger, error) {
-	return NewLogger(dir, cfg)
-}
-
 // Close closes the current daily audit file.
 func (l *Logger) Close() error {
 	l.mu.Lock()
@@ -159,12 +154,6 @@ func (l *Logger) Log(rec Record) error {
 	defer l.mu.Unlock()
 	return l.logLocked(rec)
 }
-
-// Append is an alias for Log.
-func (l *Logger) Append(rec Record) error { return l.Log(rec) }
-
-// Write is an alias for Log.
-func (l *Logger) Write(rec Record) error { return l.Log(rec) }
 
 func (l *Logger) logLocked(rec Record) error {
 	if l.closed {
@@ -262,7 +251,21 @@ func (l *Logger) Prune(now time.Time) error {
 
 func (l *Logger) pruneLocked(now time.Time) error {
 	var errs []error
-	auditCutoff := now.UTC().AddDate(0, 0, -l.opts.RetentionDays)
+	utc := now.UTC()
+	auditCutoff := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -l.opts.RetentionDays)
+	todayName := auditFilePrefix + utc.Format(dateLayout) + auditFileSuffix
+
+	// If the currently open file is older than the retention cutoff, close it
+	// so it can be pruned; the next Log call will open today's file.
+	if l.file != nil && l.date != "" {
+		if openDate, err := time.ParseInLocation(dateLayout, l.date, time.UTC); err == nil && openDate.Before(auditCutoff) {
+			_ = l.file.Close()
+			l.file = nil
+			l.date = ""
+			l.seq = 0
+			l.prev = ""
+		}
+	}
 
 	entries, err := os.ReadDir(l.dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -282,7 +285,7 @@ func (l *Logger) pruneLocked(now time.Time) error {
 			if !ok {
 				continue
 			}
-			if name == currentName || !fileDate.Before(auditCutoff) {
+			if name == currentName || name == todayName || !fileDate.Before(auditCutoff) {
 				continue
 			}
 			if err := os.Remove(filepath.Join(l.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -399,7 +402,6 @@ func (l *Logger) SaveScreenshot(data []byte, ext string) (string, error) {
 // FileVerifyResult reports the verification outcome for one audit file.
 type FileVerifyResult struct {
 	Path  string `json:"path"`
-	File  string `json:"file"`
 	Name  string `json:"name"`
 	Count int    `json:"count"`
 	OK    bool   `json:"ok"`
@@ -446,7 +448,7 @@ func VerifyDir(dir string) ([]FileVerifyResult, error) {
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		count, err := VerifyFile(path)
-		res := FileVerifyResult{Path: path, File: name, Name: name, Count: count, OK: err == nil, Err: err}
+		res := FileVerifyResult{Path: path, Name: name, Count: count, OK: err == nil, Err: err}
 		if err != nil {
 			res.Error = err.Error()
 		}
@@ -624,28 +626,7 @@ func RedactArgs(tool string, args map[string]any) map[string]any {
 	if args == nil {
 		return nil
 	}
-	out := redactMap(args)
-	if strings.EqualFold(tool, "pair") {
-		for _, key := range []string{"args", "argv", "positional"} {
-			if v, ok := out[key]; ok {
-				switch s := v.(type) {
-				case []any:
-					if len(s) >= 3 {
-						s = append([]any(nil), s...)
-						s[2] = redactedValue
-						out[key] = s
-					}
-				case []string:
-					if len(s) >= 3 {
-						cp := append([]string(nil), s...)
-						cp[2] = redactedValue
-						out[key] = cp
-					}
-				}
-			}
-		}
-	}
-	return out
+	return redactMap(args)
 }
 
 var bearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s"',;]+)`)
@@ -726,13 +707,9 @@ func redactValue(v any) any {
 }
 
 func summarizeBase64(s string) map[string]any {
-	encodings := []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
+	if raw, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return summarizeBytes(raw)
 	}
-	candidates := []string{s}
 	cleaned := strings.Map(func(r rune) rune {
 		switch r {
 		case '\n', '\r', '\t', ' ':
@@ -741,13 +718,8 @@ func summarizeBase64(s string) map[string]any {
 		return r
 	}, s)
 	if cleaned != s {
-		candidates = append(candidates, cleaned)
-	}
-	for _, candidate := range candidates {
-		for _, enc := range encodings {
-			if raw, err := enc.DecodeString(candidate); err == nil {
-				return summarizeBytes(raw)
-			}
+		if raw, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+			return summarizeBytes(raw)
 		}
 	}
 	return summarizeBytes([]byte(s))
@@ -759,16 +731,6 @@ func summarizeBytes(raw []byte) map[string]any {
 		"sha256": hex.EncodeToString(sum[:]),
 		"bytes":  len(raw),
 	}
-}
-
-// RedactArgs is a method alias for the package-level RedactArgs.
-func (l *Logger) RedactArgs(tool string, args map[string]any) map[string]any {
-	return RedactArgs(tool, args)
-}
-
-// RedactAdbArgs is a method alias for the package-level RedactAdbArgs.
-func (l *Logger) RedactAdbArgs(args []string) []string {
-	return RedactAdbArgs(args)
 }
 
 // RedactAdbArgs returns a copy of adb argv with pairing codes in `adb pair`

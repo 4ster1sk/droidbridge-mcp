@@ -294,6 +294,10 @@ func (s *Server) handleConn(conn net.Conn) {
 		if err := s.logEvent(ev); err != nil {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(readTimeout))
+		if _, err := io.WriteString(conn, "ok\n"); err != nil {
+			return
+		}
 	}
 }
 
@@ -386,10 +390,15 @@ func SendEvent(ctx context.Context, socketPath string, ev ViewerEvent) error {
 		// Signal end of stream so the server can process and close.
 		_ = uconn.CloseWrite()
 	}
-	// Wait for the server to close the connection, which confirms the event
-	// was handled (or rejected) before SendEvent returns.
-	if _, err := io.Copy(io.Discard, conn); err != nil {
+	// Read explicit acknowledgement from the server. On parse error, rejection,
+	// audit write failure, or connection limit overflow, the server closes
+	// without writing "ok\n".
+	resp, err := io.ReadAll(io.LimitReader(conn, 64))
+	if err != nil {
 		return fmt.Errorf("admin: wait for acknowledgement: %w", err)
+	}
+	if strings.TrimSpace(string(resp)) != "ok" {
+		return fmt.Errorf("admin: wait for acknowledgement: unexpected response %q", strings.TrimSpace(string(resp)))
 	}
 	return nil
 }

@@ -31,6 +31,7 @@ var (
 var (
 	packageNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`)
 	wmSizePattern      = regexp.MustCompile(`(?m)(Physical|Override)\s+size:\s*(\d+)x(\d+)`)
+	orientationPattern = regexp.MustCompile(`SurfaceOrientation:\s*(\d+)`)
 )
 
 type screenSizeCacheEntry struct {
@@ -61,11 +62,6 @@ func NewManager(runner *adb.Runner) *Manager {
 		screenTTL:   defaultScreenSizeTTL,
 		now:         time.Now,
 	}
-}
-
-// List returns the parsed output of `adb devices -l`.
-func (m *Manager) List(ctx context.Context) ([]adb.DeviceEntry, error) {
-	return m.runner.ListDevices(ctx)
 }
 
 // ResolveSerial returns the serial to use for a command. With no requested
@@ -163,6 +159,11 @@ func (m *Manager) GetScreenSize(ctx context.Context, serial string) (int, int, e
 	if err != nil {
 		return 0, 0, err
 	}
+	if orientRes, orientErr := m.runner.Run(ctx, serial, []string{"shell", "dumpsys", "input"}, nil); orientErr == nil {
+		if rot, ok := parseSurfaceOrientation(string(orientRes.Stdout)); ok && (rot == 1 || rot == 3) {
+			width, height = height, width
+		}
+	}
 
 	ttl := m.screenTTL
 	if ttl <= 0 {
@@ -212,6 +213,18 @@ func parseScreenSize(out string) (int, int, error) {
 	return 0, 0, fmt.Errorf("could not parse wm size output")
 }
 
+func parseSurfaceOrientation(out string) (int, bool) {
+	m := orientationPattern.FindStringSubmatch(out)
+	if len(m) != 2 {
+		return 0, false
+	}
+	var rot int
+	if _, err := fmt.Sscanf(m[1], "%d", &rot); err != nil {
+		return 0, false
+	}
+	return rot, true
+}
+
 // InvalidateScreenSize removes any cached screen size for serial.
 func (m *Manager) InvalidateScreenSize(serial string) {
 	m.cacheMu.Lock()
@@ -234,12 +247,19 @@ func ValidateDevicePath(p string, allowedPrefixes []string) (string, error) {
 			return "", errors.New("device path must not contain control characters or newlines")
 		}
 	}
-	if strings.Contains(p, "..") {
-		return "", errors.New("device path must not contain '..' traversal")
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "", errors.New("device path must not contain '..' traversal")
+		}
 	}
 	cleaned := path.Clean(p)
-	if cleaned == "." || cleaned == "/" || strings.Contains(cleaned, "..") {
+	if cleaned == "." || cleaned == "/" {
 		return "", errors.New("device path is not allowed")
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." {
+			return "", errors.New("device path is not allowed")
+		}
 	}
 	if !strings.HasPrefix(cleaned, "/") {
 		return "", errors.New("device path must be absolute")

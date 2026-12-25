@@ -41,7 +41,6 @@ type Options struct {
 	Control        bool
 	AdminSocket    string
 	FallbackLogDir string
-	ExtraArgs      []string
 }
 
 // Run launches scrcpy, forwards termination signals to the child, and reports
@@ -62,7 +61,9 @@ func Run(ctx context.Context, opts Options) error {
 			return err
 		}
 	} else {
-		resolved, err := resolveSerial(ctx, opts)
+		resolveCtx, stopResolve := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		resolved, err := resolveSerial(resolveCtx, opts)
+		stopResolve()
 		if err != nil {
 			return err
 		}
@@ -194,17 +195,6 @@ func validateOptions(opts Options) error {
 	if opts.ADBServerPort < 1 || opts.ADBServerPort > 65535 {
 		return fmt.Errorf("viewer: adb server port must be between 1 and 65535, got %d", opts.ADBServerPort)
 	}
-	for _, arg := range opts.ExtraArgs {
-		if strings.ContainsRune(arg, 0) {
-			return errors.New("viewer: extra argument contains NUL byte")
-		}
-		if !opts.Control && arg == "--control" {
-			return errors.New("viewer: --control is only allowed when Control is enabled")
-		}
-		if opts.Control && arg == "--no-control" {
-			return errors.New("viewer: --no-control conflicts with Control")
-		}
-	}
 	return nil
 }
 
@@ -226,12 +216,11 @@ func resolveSerial(ctx context.Context, opts Options) (string, error) {
 }
 
 func buildScrcpyArgs(opts Options, serial string) []string {
-	args := make([]string, 0, len(opts.ExtraArgs)+3)
+	args := make([]string, 0, 3)
 	if !opts.Control {
 		args = append(args, "--no-control")
 	}
 	args = append(args, "-s", serial)
-	args = append(args, opts.ExtraArgs...)
 	return args
 }
 
@@ -281,6 +270,11 @@ func reportEvent(opts Options, ev admin.ViewerEvent) {
 	}
 }
 
+type fallbackViewerEvent struct {
+	Timestamp string `json:"ts"`
+	admin.ViewerEvent
+}
+
 func appendFallback(dir string, ev admin.ViewerEvent) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("viewer: fallback log dir must not be empty")
@@ -288,7 +282,10 @@ func appendFallback(dir string, ev admin.ViewerEvent) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create fallback dir %s: %w", dir, err)
 	}
-	data, err := json.Marshal(ev)
+	data, err := json.Marshal(fallbackViewerEvent{
+		Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
+		ViewerEvent: ev,
+	})
 	if err != nil {
 		return fmt.Errorf("marshal viewer event: %w", err)
 	}
