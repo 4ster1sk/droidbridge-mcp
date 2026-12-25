@@ -81,6 +81,7 @@ jobs:
           name: droidbridge-dist
           path: dist
       - name: Install and verify .deb on Debian 12 (bookworm)
+        shell: bash
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
@@ -93,6 +94,7 @@ jobs:
           test -f /etc/droidbridge/config.json
           getent passwd droidbridge
           getent group droidbridge-view
+          getent group plugdev
           dpkg -r droidbridge-mcp
           dpkg -P droidbridge-mcp
 
